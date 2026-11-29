@@ -3,8 +3,9 @@ namespace FerryDesk;
 
 using Osysharp.Llm;
 
-/// Everybody at the desk reads what the model cost.
+/// Everybody at the desk reads what the model cost, and sets what it may spend.
 policy ReadsModelUsage => true;
+policy ManagesModelSpend => true;
 
 /// What a traveller is asking for.
 public class Crossing {
@@ -48,6 +49,28 @@ LlmResult AskWithTimetable(string question, LlmToolChoice choice) {
   request.ToolChoice = choice;
   if (choice == LlmToolChoice.Named) { request.ToolChoiceName = "next_sailing"; }
   return await Llm.Complete(request, new LlmCall());
+}
+
+/// A question the desk may look up on the web — Anthropic's own web search, at most three times.
+LlmRequest LookUp(string question) {
+  var request = RequestOf(question, "You answer travellers of a ferry line.");
+  request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebSearch, MaxUses = 3 });
+  return request;
+}
+
+/// One streamed turn: the closing event, which carries the whole answer to send back.
+LlmStreamEvent StreamedTurn(LlmRequest request) {
+  LlmStreamEvent? closing = null;
+  await foreach (var e in Llm.Stream(request, new LlmCall())) {
+    if (e.Kind == LlmStreamEventKind.MessageComplete) { closing = e; }
+  }
+  return closing!;
+}
+
+/// The model's answer goes into the conversation as the assistant's turn, exactly as it came, and the traveller asks on.
+void AskOn(LlmRequest request, List<LlmContentBlock> answer, string question) {
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = answer });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = question } ] });
 }
 
 string Recite(string question) {

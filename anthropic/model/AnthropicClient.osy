@@ -34,96 +34,274 @@ public class AnthropicClient : ILlmClient {
   /// class that contains itself).
   public bool NativeStructuredOutput = true;
 
+  /// How many times a turn the model paused (`pause_turn`) is continued before what it has said is the answer. A long
+  /// run of web searches pauses so the turn can be resumed; this bounds the resuming. ⛔ It can only lower the most the
+  /// Llm kit allows a call (`LlmRequest.ContinuationsAllowed`), never raise it.
+  public int MostContinuations = 10;
+
+  /// ⭐ THE WHOLE ANSWER. A turn Anthropic paused (`pause_turn` — a long run of its own tools) is continued here, by
+  /// sending what it has said so far back as the assistant's turn, until it ends: the caller sees one answer, and the
+  /// counts of every leg summed, which is what the meter prices.
   internal LlmResponse Complete(LlmRequest request) {
-    var r = Http.Post(BaseUrl + "/v1/messages", Body(request, false), "application/json", Headers(false));
-    if (!r.IsSuccess) { throw new ExternalServiceException(Failure(r.StatusCode, r.Body)); }
+    var answer = new LlmResponse();
+    var legs = 0;
+    var going = true;
+    while (going) {
+      var r = Http.Post(BaseUrl + "/v1/messages", Body(request, false, answer.Content, answer.WebSearches, answer.WebFetches),
+                        "application/json", Headers(false));
+      if (!r.IsSuccess) { throw new ExternalServiceException(Failure(r.StatusCode, r.Body)); }
 
-    var answer = JsonSerializer.Deserialize<AnthropicMessageResponse>(r.Body);
-    List<LlmContentBlock> content = [];
-    foreach (var block in answer.Content) {
-      if (block.Type == "text") {
-        content.Add(new LlmContentBlock { Kind = LlmBlockKind.Text, Text = block.Text ?? "" });
-      } else if (block.Type == "tool_use") {
-        content.Add(new LlmContentBlock {
-          Kind = LlmBlockKind.ToolUse,
-          ToolUseId = block.Id ?? "",
-          ToolName = block.Name ?? "",
-          // A `Json` value IS its own text, so this is the text — NOT `JsonSerializer.Serialize`, which would
-          // encode a document a second time and hand the caller a JSON string of escaped JSON.
-          InputJson = block.Input ?? "{}",
-        });
+      var leg = JsonSerializer.Deserialize<AnthropicMessageResponse>(r.Body);
+      foreach (var raw in JsonSerializer.Deserialize<AnthropicRawMessageResponse>(r.Body).Content) {
+        var block = BlockOf(raw);
+        if (block != null) { answer.Content.Add(block!); }
       }
+      var usage = leg.Usage;
+      var legPrompt = 0;
+      var legAnswer = 0;
+      if (usage != null) {
+        legPrompt = usage.InputTokens + (usage.CacheCreationInputTokens ?? 0) + (usage.CacheReadInputTokens ?? 0);
+        legAnswer = usage.OutputTokens;
+        answer.InputTokens = answer.InputTokens + usage.InputTokens;
+        answer.OutputTokens = answer.OutputTokens + usage.OutputTokens;
+        answer.CacheCreationTokens = answer.CacheCreationTokens + (usage.CacheCreationInputTokens ?? 0);
+        answer.CacheReadTokens = answer.CacheReadTokens + (usage.CacheReadInputTokens ?? 0);
+        if (usage.ServerToolUse != null) {
+          answer.WebSearches = answer.WebSearches + (usage.ServerToolUse!.WebSearchRequests ?? 0);
+          answer.WebFetches = answer.WebFetches + (usage.ServerToolUse!.WebFetchRequests ?? 0);
+        }
+      }
+      legs = legs + 1;
+      answer.StopReason = Stopped(leg.StopReason);
+      var used = answer.InputTokens + answer.CacheCreationTokens + answer.CacheReadTokens + answer.OutputTokens;
+      going = leg.StopReason == "pause_turn"
+        && MayGoOn(request, legs, used, legPrompt + legAnswer, answer.WebSearches, answer.WebFetches);
     }
+    return answer;
+  }
 
-    var usage = answer.Usage;
-    return new LlmResponse {
-      Content = content,
-      StopReason = Stopped(answer.StopReason),
-      InputTokens = usage == null ? 0 : usage.InputTokens,
-      OutputTokens = usage == null ? 0 : usage.OutputTokens,
-      CacheCreationTokens = usage == null ? 0 : (usage.CacheCreationInputTokens ?? 0),
-      CacheReadTokens = usage == null ? 0 : (usage.CacheReadInputTokens ?? 0),
-    };
+  /// ⛔ WHETHER A PAUSED TURN IS CONTINUED: never past the continuations the Llm kit allows this call
+  /// (`ContinuationsAllowed`, which `MostContinuations` can only lower), never into a round that could take the call past
+  /// the tokens it holds room for (`TokensReserved`) — the next round sends the last one's prompt and answer again and
+  /// may write a whole output bound — and never once a provider tool has no use left that was reserved.
+  bool MayGoOn(LlmRequest request, int legs, int usedTokens, int lastRound, int searches, int fetches) {
+    var most = MostContinuations < request.ContinuationsAllowed ? MostContinuations : request.ContinuationsAllowed;
+    if (legs > most) { return false; }
+    var next = lastRound + (request.MaxTokens ?? MaxTokens);
+    if ((long)usedTokens + next > request.TokensReserved) { return false; }
+    foreach (var tool in request.ServerTools) {
+      if (UsesLeft(tool, searches, fetches) < 1) { return false; }
+    }
+    return true;
+  }
+
+  /// The uses of a provider tool left of what the request allows, after those the provider has reported.
+  int UsesLeft(LlmServerTool tool, int searches, int fetches) {
+    return tool.MaxUses - (tool.Kind == LlmServerToolKind.WebSearch ? searches : fetches);
+  }
+
+  /// One block of an answer as the caller sees it, from the JSON it arrived as. A block Anthropic made for itself — its
+  /// own tool's call or result, a thinking block — keeps that JSON whole (`ProviderJson`): it goes back exactly so. Null
+  /// for a kind this client does not know.
+  LlmContentBlock? BlockOf(string raw) {
+    var block = JsonSerializer.Deserialize<AnthropicBlock>(raw);
+    if (block.Type == "text") {
+      var text = new LlmContentBlock { Kind = LlmBlockKind.Text, Text = block.Text ?? "" };
+      if (block.Citations != null) { string cites = block.Citations!; text.CitationsJson = cites; }
+      return text;
+    }
+    if (block.Type == "tool_use") {
+      // A `Json` value IS its own text, so this is the text — NOT `JsonSerializer.Serialize`, which would encode a
+      // document a second time and hand the caller a JSON string of escaped JSON.
+      return new LlmContentBlock { Kind = LlmBlockKind.ToolUse, ToolUseId = block.Id ?? "", ToolName = block.Name ?? "",
+                                   InputJson = block.Input ?? "{}" };
+    }
+    if (block.Type == "server_tool_use") {
+      return new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse, ToolUseId = block.Id ?? "", ToolName = block.Name ?? "",
+                                   InputJson = block.Input ?? "{}", ProviderJson = raw };
+    }
+    if (block.Type.EndsWith("_tool_result") && block.Type != "tool_result") {
+      return new LlmContentBlock { Kind = LlmBlockKind.ServerToolResult, ToolUseId = block.ToolUseId ?? "", ToolName = block.Type,
+                                   ProviderJson = raw };
+    }
+    if (block.Type == "thinking" || block.Type == "redacted_thinking") {
+      return new LlmContentBlock { Kind = LlmBlockKind.Thinking, Text = block.Thinking ?? "", ProviderJson = raw };
+    }
+    return null;
   }
 
   /// The answer as it is written. Anthropic reports the INPUT counts on `message_start` and the OUTPUT count on
   /// `message_delta`, so both are carried across the loop and sent together in the one `MessageComplete` the
-  /// meter prices from.
+  /// meter prices from — with the whole answer (`Content`), so the caller sends back every block as it came.
+  ///
+  /// A block Anthropic makes for itself is handed on whole once it is complete (`ProviderBlock`): its own tool's call,
+  /// what the tool found, the model's thinking with its signature. A paused turn (`pause_turn`) is continued, as in
+  /// `Complete`, and its events go on in the same stream.
   internal stream<LlmStreamEvent> Stream(LlmRequest request) {
     var inputTokens = 0;
     var outputTokens = 0;
     var cacheCreation = 0;
     var cacheRead = 0;
-    var toolUseId = "";
+    var searches = 0;
+    var fetches = 0;
+    List<LlmContentBlock> content = [];
+    var stopped = "";
+    var legs = 0;
+    var going = true;
 
-    foreach (var frame in Http.StreamEvents(BaseUrl + "/v1/messages", Body(request, true), "application/json", Headers(true))) {
-      var e = JsonSerializer.Deserialize<AnthropicStreamEvent>(frame);
+    while (going) {
+      var legInput = 0;
+      var legOutput = 0;
+      var legCacheCreation = 0;
+      var legCacheRead = 0;
+      var legSearches = 0;
+      var legFetches = 0;
+      stopped = "";
+      // The block being written: its kind, and what has arrived of it.
+      var open = "";
+      var toolUseId = "";
+      var toolName = "";
+      var input = "";
+      var text = "";
+      var thinking = "";
+      var signature = "";
+      var whole = "";
+      List<Json> cites = [];
 
-      if (e.Type == "message_start") {
-        var start = e.Message == null ? null : e.Message.Usage;
-        if (start != null) {
-          inputTokens = start.InputTokens;
-          cacheCreation = start.CacheCreationInputTokens ?? 0;
-          cacheRead = start.CacheReadInputTokens ?? 0;
-        }
-      } else if (e.Type == "content_block_start") {
-        var opened = e.ContentBlock;
-        if (opened != null && opened.Type == "tool_use") {
-          toolUseId = opened.Id ?? "";
-          yield return new LlmStreamEvent {
-            Kind = LlmStreamEventKind.ToolUseStart, ToolUseId = toolUseId, ToolName = opened.Name ?? "",
-          };
-        }
-      } else if (e.Type == "content_block_delta") {
-        var delta = e.Delta;
-        if (delta != null && delta.Type == "text_delta") {
-          yield return new LlmStreamEvent { Kind = LlmStreamEventKind.TextDelta, Delta = delta.Text ?? "" };
-        } else if (delta != null && delta.Type == "input_json_delta") {
-          // The id comes from the block that OPENED, not from the delta — Anthropic does not repeat it, and an
-          // empty id here is a tool call the consumer cannot attach its arguments to.
-          yield return new LlmStreamEvent {
-            Kind = LlmStreamEventKind.ToolInputDelta, ToolUseId = toolUseId, InputDelta = delta.PartialJson ?? "",
-          };
-        }
-      } else if (e.Type == "content_block_stop") {
-        if (toolUseId != "") {
-          yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ToolUseEnd, ToolUseId = toolUseId };
+      // The body is built from the Llm kit's own copy of the request (never the app's), with the provider tools' uses
+      // already reported taken off what each may still make.
+      foreach (var frame in Http.StreamEvents(BaseUrl + "/v1/messages", Body(request, true, content, searches, fetches),
+                                              "application/json", Headers(true))) {
+        var e = JsonSerializer.Deserialize<AnthropicStreamEvent>(frame);
+
+        if (e.Type == "message_start") {
+          var start = e.Message == null ? null : e.Message.Usage;
+          if (start != null) {
+            legInput = start.InputTokens;
+            legCacheCreation = start.CacheCreationInputTokens ?? 0;
+            legCacheRead = start.CacheReadInputTokens ?? 0;
+          }
+        } else if (e.Type == "content_block_start") {
+          var opened = e.ContentBlock;
+          open = opened == null ? "" : opened.Type;
           toolUseId = "";
-        }
-      } else if (e.Type == "message_delta") {
-        if (e.Usage != null) { outputTokens = e.Usage.OutputTokens; }
-        var ending = e.Delta;
-        if (ending != null && ending.StopReason != null) {
-          yield return new LlmStreamEvent {
-            Kind = LlmStreamEventKind.MessageComplete,
-            StopReason = Stopped(ending.StopReason),
-            InputTokens = inputTokens,
-            OutputTokens = outputTokens,
-            CacheCreationTokens = cacheCreation,
-            CacheReadTokens = cacheRead,
-          };
+          toolName = "";
+          input = "";
+          text = "";
+          thinking = "";
+          signature = "";
+          whole = "";
+          cites = [];
+          if (open == "tool_use" || open == "server_tool_use") {
+            toolUseId = opened.Id ?? "";
+            toolName = opened.Name ?? "";
+            if (open == "tool_use") {
+              yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ToolUseStart, ToolUseId = toolUseId, ToolName = toolName };
+            }
+          } else if (open == "text") {
+            text = opened.Text ?? "";
+          } else if (open == "thinking") {
+            thinking = opened.Thinking ?? "";
+            signature = opened.Signature ?? "";
+          } else if (open != "") {
+            // A block that arrives whole — what a server tool found, a redacted thinking block: kept as it came.
+            var raw = JsonSerializer.Deserialize<AnthropicRawStreamEvent>(frame);
+            if (raw.ContentBlock != null) { string block = raw.ContentBlock!; whole = block; }
+          }
+        } else if (e.Type == "content_block_delta") {
+          var delta = e.Delta;
+          if (delta != null && delta.Type == "text_delta") {
+            text = text + (delta.Text ?? "");
+            yield return new LlmStreamEvent { Kind = LlmStreamEventKind.TextDelta, Delta = delta.Text ?? "" };
+          } else if (delta != null && delta.Type == "input_json_delta") {
+            input = input + (delta.PartialJson ?? "");
+            // The id comes from the block that OPENED, not from the delta — Anthropic does not repeat it, and an
+            // empty id here is a tool call the consumer cannot attach its arguments to.
+            if (open == "tool_use") {
+              yield return new LlmStreamEvent {
+                Kind = LlmStreamEventKind.ToolInputDelta, ToolUseId = toolUseId, InputDelta = delta.PartialJson ?? "",
+              };
+            }
+          } else if (delta != null && delta.Type == "thinking_delta") {
+            thinking = thinking + (delta.Thinking ?? "");
+          } else if (delta != null && delta.Type == "signature_delta") {
+            signature = signature + (delta.Signature ?? "");
+          } else if (delta != null && delta.Type == "citations_delta" && delta.Citation != null) {
+            cites.Add(delta.Citation!);
+            string cited = delta.Citation!;
+            yield return new LlmStreamEvent { Kind = LlmStreamEventKind.Citation, CitationJson = cited };
+          }
+        } else if (e.Type == "content_block_stop") {
+          if (open == "tool_use") {
+            yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ToolUseEnd, ToolUseId = toolUseId };
+            content.Add(new LlmContentBlock { Kind = LlmBlockKind.ToolUse, ToolUseId = toolUseId, ToolName = toolName,
+                                              InputJson = input == "" ? "{}" : input });
+          } else if (open == "text") {
+            var written = new LlmContentBlock { Kind = LlmBlockKind.Text, Text = text };
+            if (cites.Count > 0) { written.CitationsJson = JsonSerializer.Serialize(cites); }
+            if (text != "" || cites.Count > 0) { content.Add(written); }
+          } else if (open == "server_tool_use") {
+            Json arguments = input == "" ? "{}" : input;
+            var made = new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse, ToolUseId = toolUseId, ToolName = toolName,
+              InputJson = input == "" ? "{}" : input,
+              ProviderJson = JsonSerializer.Serialize(new { type = "server_tool_use", id = toolUseId, name = toolName, input = arguments }) };
+            content.Add(made);
+            yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ProviderBlock, Block = made };
+          } else if (open == "thinking") {
+            var made = new LlmContentBlock { Kind = LlmBlockKind.Thinking, Text = thinking,
+              ProviderJson = JsonSerializer.Serialize(new { type = "thinking", thinking = thinking, signature = signature }) };
+            content.Add(made);
+            yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ProviderBlock, Block = made };
+          } else if (whole != "") {
+            var made = BlockOf(whole);
+            if (made != null) {
+              content.Add(made!);
+              yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ProviderBlock, Block = made };
+            }
+          }
+          open = "";
+        } else if (e.Type == "message_delta") {
+          // Anthropic's closing counts are the message's whole: the output, and — with its own tools — the input too.
+          if (e.Usage != null) {
+            legOutput = e.Usage.OutputTokens;
+            if (e.Usage.InputTokens > 0) { legInput = e.Usage.InputTokens; }
+            if (e.Usage.CacheCreationInputTokens != null) { legCacheCreation = e.Usage.CacheCreationInputTokens ?? 0; }
+            if (e.Usage.CacheReadInputTokens != null) { legCacheRead = e.Usage.CacheReadInputTokens ?? 0; }
+            if (e.Usage.ServerToolUse != null) {
+              legSearches = e.Usage.ServerToolUse!.WebSearchRequests ?? 0;
+              legFetches = e.Usage.ServerToolUse!.WebFetchRequests ?? 0;
+            }
+          }
+          var ending = e.Delta;
+          if (ending != null && ending.StopReason != null) { stopped = ending.StopReason ?? ""; }
         }
       }
+
+      inputTokens = inputTokens + legInput;
+      outputTokens = outputTokens + legOutput;
+      cacheCreation = cacheCreation + legCacheCreation;
+      cacheRead = cacheRead + legCacheRead;
+      searches = searches + legSearches;
+      fetches = fetches + legFetches;
+      legs = legs + 1;
+      var used = inputTokens + cacheCreation + cacheRead + outputTokens;
+      going = stopped == "pause_turn"
+        && MayGoOn(request, legs, used, legInput + legCacheCreation + legCacheRead + legOutput, searches, fetches);
+    }
+
+    // A stream that ended without its stop reason sends no closing event: the call path records that it reported none.
+    if (stopped != "") {
+      yield return new LlmStreamEvent {
+        Kind = LlmStreamEventKind.MessageComplete,
+        StopReason = Stopped(stopped),
+        InputTokens = inputTokens,
+        OutputTokens = outputTokens,
+        CacheCreationTokens = cacheCreation,
+        CacheReadTokens = cacheRead,
+        WebSearches = searches,
+        WebFetches = fetches,
+        Content = content,
+      };
     }
   }
 
@@ -144,9 +322,13 @@ public class AnthropicClient : ILlmClient {
   /// ⭐ A TYPED BODY, and the ignore condition is why — `temperature`, `top_p` and `tools` must each be ABSENT rather
   /// than null when they do not apply, and they are independent axes. See the note at the top of `AnthropicWire.osy`:
   /// four hand-written shapes would be one per combination, and a sampling one would send `"temperature": null`.
-  Json Body(LlmRequest request, bool streaming) {
+  ///
+  /// `soFar` is what the model has said of a turn it paused (`pause_turn`): sent back as the assistant's turn, so it goes
+  /// on from there. Empty for a new turn.
+  Json Body(LlmRequest request, bool streaming, List<LlmContentBlock> soFar, int searches = 0, int fetches = 0) {
     List<Json> messages = [];
     foreach (var m in request.Messages) { messages.Add(Message(m)); }
+    if (soFar.Count > 0) { messages.Add(Message(new LlmMessage { Role = "assistant", Content = soFar })); }
 
     var body = new AnthropicMessageRequest {
       Model = request.Model,
@@ -156,7 +338,7 @@ public class AnthropicClient : ILlmClient {
       Stream = streaming,
     };
 
-    if (request.Tools.Count > 0) {
+    if (request.Tools.Count > 0 || request.ServerTools.Count > 0) {
       List<Json> declared = [];
       var index = 0;
       foreach (var t in request.Tools) {
@@ -172,6 +354,8 @@ public class AnthropicClient : ILlmClient {
         }
         index = index + 1;
       }
+      // The provider's own tools, after the app's: already held to the organization's policy by the call path.
+      foreach (var tool in request.ServerTools) { declared.Add(ServerTool(tool, request.Model, UsesLeft(tool, searches, fetches))); }
       body.Tools = declared;
     }
 
@@ -191,14 +375,51 @@ public class AnthropicClient : ILlmClient {
       else if (request.ToolChoice == LlmToolChoice.Named) { body.ToolChoice = new { type = "tool", name = request.ToolChoiceName ?? "" }; }
     }
 
-    // A document of a schema: the answer still arrives as one text block, whose text is the JSON.
-    if (request.OutputSchemaJson != null && NativeStructuredOutput) {
+    // A document of a schema: the answer still arrives as one text block, whose text is the JSON. And the effort, when
+    // the request says one — sent with adaptive thinking, so the model decides how much to think, up to it.
+    var shaped = request.OutputSchemaJson != null && NativeStructuredOutput;
+    var effort = request.Effort == null ? "" : EffortWord(request.Effort!);
+    if (shaped) {
       Json schema = request.OutputSchemaJson!;
-      body.OutputConfig = new { format = new { type = "json_schema", schema = schema } };
+      if (effort != "") {
+        body.OutputConfig = new { format = new { type = "json_schema", schema = schema }, effort = effort };
+      } else {
+        body.OutputConfig = new { format = new { type = "json_schema", schema = schema } };
+      }
+    } else if (effort != "") {
+      body.OutputConfig = new { effort = effort };
     }
+    if (effort != "") { body.Thinking = new { type = "adaptive" }; }
 
     return JsonSerializer.Serialize(body,
       new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });
+  }
+
+  /// One of the provider's own tools, as Anthropic declares it — the version with dynamic filtering on the models that
+  /// have it, the first one on the models that do not (`AcceptsSampling`'s list of older models). `max_uses` always: the
+  /// uses left of what the reservation was made for (`usesLeft` — all of them on a new turn).
+  Json ServerTool(LlmServerTool tool, string model, int usesLeft) {
+    var search = tool.Kind == LlmServerToolKind.WebSearch;
+    var older = AcceptsSampling(model);
+    var type = search ? (older ? "web_search_20250305" : "web_search_20260209") : (older ? "web_fetch_20250910" : "web_fetch_20260209");
+    var name = search ? "web_search" : "web_fetch";
+    var most = usesLeft < tool.MaxUses ? usesLeft : tool.MaxUses;
+    if (tool.AllowedDomains.Count > 0) {
+      return Document(new { type = type, name = name, max_uses = most, allowed_domains = tool.AllowedDomains });
+    }
+    if (tool.BlockedDomains.Count > 0) {
+      return Document(new { type = type, name = name, max_uses = most, blocked_domains = tool.BlockedDomains });
+    }
+    return Document(new { type = type, name = name, max_uses = most });
+  }
+
+  /// Anthropic's word for an effort.
+  string EffortWord(LlmEffort effort) {
+    if (effort == LlmEffort.Low) { return "low"; }
+    if (effort == LlmEffort.Medium) { return "medium"; }
+    if (effort == LlmEffort.High) { return "high"; }
+    if (effort == LlmEffort.XHigh) { return "xhigh"; }
+    return "max";
   }
 
   Json Message(LlmMessage message) {
@@ -206,7 +427,22 @@ public class AnthropicClient : ILlmClient {
     var index = 0;
     foreach (var b in message.Content) {
       var last = index == message.Content.Count - 1;
-      if (b.Kind == LlmBlockKind.Text) {
+      if (b.Kind == LlmBlockKind.Text && b.CitationsJson != null) {
+        // A text that cites its sources goes back with them — only in the model's own turn, and only as citations.
+        Json cites = Checked(message, b, b.CitationsJson!);
+        if (message.CacheBreakpoint && last) {
+          content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites, cache_control = new { type = "ephemeral" } }));
+        } else {
+          content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites }));
+        }
+      } else if (b.Kind == LlmBlockKind.ServerToolUse || b.Kind == LlmBlockKind.ServerToolResult || b.Kind == LlmBlockKind.Thinking) {
+        // ⛔ AS IT CAME. Anthropic checks these — a thinking block's signature, a search result's encrypted content.
+        if (b.ProviderJson == null) {
+          throw new ArgumentException("A " + b.Kind.ToString() + " block goes back to Anthropic exactly as it came, and this one "
+            + "has no `ProviderJson`: send back the blocks of the answer itself (`response.Content`).");
+        }
+        content.Add(ProvidersOwn(message, b));
+      } else if (b.Kind == LlmBlockKind.Text) {
         if (message.CacheBreakpoint && last) {
           content.Add(Document(new { type = "text", text = b.Text ?? "", cache_control = new { type = "ephemeral" } }));
         } else {
@@ -233,6 +469,68 @@ public class AnthropicClient : ILlmClient {
       index = index + 1;
     }
     return new { role = message.Role, content = content };
+  }
+
+  /// ⛔ A BLOCK ANTHROPIC MADE, CHECKED BEFORE IT GOES BACK — the text the caller holds is never sent as it is. It must be
+  /// in the model's own turn, of a type Anthropic makes for the block's kind (`ProviderBlockTypes`): its own tool's call
+  /// (one of its tools'), that tool's result, the model's thinking. What goes out is rebuilt from what was read
+  /// (`AnthropicSentBlock`), so a key the provider would read and this check did not — another spelling of `type`, a
+  /// second `type` — is never sent; and what is nested in it (a result's content, a call's input) is sent as the platform
+  /// writes it, after `Checked` has refused any source in it that is not text or base64 data, which Anthropic would
+  /// fetch from wherever it points. The values Anthropic checks (a signature, encrypted content) are kept exactly.
+  ///
+  /// SECURITY-INVARIANT(llm-provider-web-tools-are-held-to-the-orgs-policy): no block the app wrote reaches Anthropic as
+  /// one Anthropic made — guarded by tests/anthropic.test.osy `a_provider_block_the_app_made_is_refused_before_anything_is_sent`.
+  Json ProvidersOwn(LlmMessage message, LlmContentBlock b) {
+    Json canonical = Checked(message, b, b.ProviderJson!);
+    var read = JsonSerializer.Deserialize<AnthropicSentBlock>(canonical);
+    if (!ProviderBlockTypes(b.Kind).Contains(read.Type)) {
+      throw new ArgumentException($"A {b.Kind} block cannot go back to Anthropic as `{read.Type}`: send back the blocks of "
+        + "the answer itself (`response.Content`). Nothing was sent.");
+    }
+    if (read.Type == "server_tool_use" && !ProviderToolNames().Contains(read.Name ?? "")) {
+      throw new ArgumentException($"`{read.Name}` is not one of Anthropic's own tools this client sends back. Nothing was sent.");
+    }
+    return JsonSerializer.Serialize(read,
+      new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });
+  }
+
+  /// The types Anthropic makes for each kind of block it hands back: what this client accepts back, nothing else.
+  List<string> ProviderBlockTypes(LlmBlockKind kind) {
+    if (kind == LlmBlockKind.ServerToolUse) { return ["server_tool_use"]; }
+    if (kind == LlmBlockKind.ServerToolResult) {
+      return ["web_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result",
+              "bash_code_execution_tool_result", "text_editor_code_execution_tool_result"];
+    }
+    if (kind == LlmBlockKind.Thinking) { return ["thinking", "redacted_thinking"]; }
+    return [];
+  }
+
+  /// Anthropic's own tools a call may be to: web search and fetch, and the code they filter results with.
+  List<string> ProviderToolNames() {
+    return ["web_search", "web_fetch", "code_execution", "bash_code_execution", "text_editor_code_execution"];
+  }
+
+  /// A provider-made document the caller hands back, as the platform writes it — checked on that writing, which is what
+  /// is sent: only in the model's own turn; every key spelled `type` spelled exactly so; and every `source` in it
+  /// text or base64 data (one flat object, every `type` in it `text` or `base64`) — never a URL or a file Anthropic
+  /// would go and get.
+  Json Checked(LlmMessage message, LlmContentBlock b, string made) {
+    if (message.Role != "assistant") {
+      throw new ArgumentException($"A {b.Kind} block's provider JSON or citations go back only in the model's own turn "
+        + "(an `assistant` message). Nothing was sent.");
+    }
+    Json parsed = made;
+    var written = JsonSerializer.Serialize(parsed);
+    if (Regex.IsMatch(written, "\"(?!type\")(?i:type)\"\\s*:")
+        || Regex.IsMatch(written, "\"source\"\\s*:\\s*\\{[^{}]*[{\\[]")
+        || Regex.IsMatch(written, "\"source\"\\s*:\\s*\\{(?![^{}]*\"type\"\\s*:)")
+        || Regex.IsMatch(written, "\"source\"\\s*:\\s*\\{[^{}]*\"type\"\\s*:\\s*\"(?!(text|base64)\")")) {
+      throw new ArgumentException($"A {b.Kind} block names a source Anthropic would fetch, or spells `type` another way: "
+        + "send back the blocks of the answer itself (`response.Content`). Nothing was sent.");
+    }
+    Json checkedJson = written;
+    return checkedJson;
   }
 
   /// The system prompt. `SystemSegments` wins when it is set — that is the seam's rule — and a breakpoint is placed at
@@ -276,6 +574,7 @@ public class AnthropicClient : ILlmClient {
     return blocks;
   }
 
+  /// Why the model stopped. A turn still paused after `MostContinuations` (`pause_turn`) ends as it stands.
   LlmStopReason Stopped(string? reason) {
     if (reason == "tool_use") { return LlmStopReason.ToolUse; }
     if (reason == "max_tokens") { return LlmStopReason.MaxTokens; }

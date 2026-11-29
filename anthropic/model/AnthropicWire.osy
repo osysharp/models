@@ -32,8 +32,12 @@ public class AnthropicMessageRequest {
   [ExternalName("top_p")] public decimal? TopP;
   /// Absent when the model decides for itself, which is Anthropic's default.
   [ExternalName("tool_choice")] public Json? ToolChoice;
-  /// The answer's shape, when the request asks for a document of a schema. Absent for free text.
+  /// The answer's shape, when the request asks for a document of a schema, and the effort, when it says one. Absent
+  /// when it says neither.
   [ExternalName("output_config")] public Json? OutputConfig;
+  /// `{"type":"adaptive"}` when the request says its effort: the model decides how much to think, up to it. Absent
+  /// otherwise — the model's own default.
+  [ExternalName("thinking")] public Json? Thinking;
 }
 
 /// What comes back from a non-streaming call.
@@ -43,6 +47,12 @@ public class AnthropicMessageResponse {
   [ExternalName("usage")] public AnthropicUsage? Usage;
 }
 
+/// The same answer, keeping each block as the JSON it arrived as: a block the provider made for itself goes back
+/// exactly so.
+public class AnthropicRawMessageResponse {
+  [ExternalName("content")] public List<Json> Content = [];
+}
+
 /// One block of the answer. `input` is the tool's arguments, handed on as the JSON text it arrived as.
 public class AnthropicBlock {
   [ExternalName("type")] public string Type = "";
@@ -50,6 +60,30 @@ public class AnthropicBlock {
   [ExternalName("id")] public string? Id;
   [ExternalName("name")] public string? Name;
   [ExternalName("input")] public Json? Input;
+  /// A text block's sources (web search cites what it found).
+  [ExternalName("citations")] public Json? Citations;
+  /// A server tool's result: which use it answers, and what it found.
+  [ExternalName("tool_use_id")] public string? ToolUseId;
+  [ExternalName("content")] public Json? Content;
+  /// A thinking block: its summary (often empty) and the signature it is checked by.
+  [ExternalName("thinking")] public string? Thinking;
+  [ExternalName("signature")] public string? Signature;
+}
+
+/// A block Anthropic made, as this client sends it back: the fields Anthropic's own blocks have, read from what the
+/// caller handed back and written again — so nothing goes out that this client did not read (`ProvidersOwn`). Absent
+/// fields stay absent.
+class AnthropicSentBlock {
+  [ExternalName("type")] public string Type = "";
+  [ExternalName("id")] public string? Id;
+  [ExternalName("name")] public string? Name;
+  [ExternalName("input")] public Json? Input;
+  [ExternalName("caller")] public Json? Caller;
+  [ExternalName("tool_use_id")] public string? ToolUseId;
+  [ExternalName("content")] public Json? Content;
+  [ExternalName("thinking")] public string? Thinking;
+  [ExternalName("signature")] public string? Signature;
+  [ExternalName("data")] public string? Data;
 }
 
 /// The token counts. ⚠ The meter prices from these — report what Anthropic reported.
@@ -58,6 +92,14 @@ public class AnthropicUsage {
   [ExternalName("output_tokens")] public int OutputTokens;
   [ExternalName("cache_creation_input_tokens")] public int? CacheCreationInputTokens;
   [ExternalName("cache_read_input_tokens")] public int? CacheReadInputTokens;
+  /// How many times its own tools ran.
+  [ExternalName("server_tool_use")] public AnthropicServerToolUsage? ServerToolUse;
+}
+
+/// The uses of Anthropic's own tools in one answer. The meter prices them from the price book.
+public class AnthropicServerToolUsage {
+  [ExternalName("web_search_requests")] public int? WebSearchRequests;
+  [ExternalName("web_fetch_requests")] public int? WebFetchRequests;
 }
 
 /// One server-sent event of a streamed answer. Every event carries its `type`; the rest of the fields belong to some
@@ -71,6 +113,12 @@ public class AnthropicStreamEvent {
   [ExternalName("index")] public int? Index;
 }
 
+/// The same event, keeping the block that opens as the JSON it arrived as — a block the provider made whole goes back
+/// exactly so.
+public class AnthropicRawStreamEvent {
+  [ExternalName("content_block")] public Json? ContentBlock;
+}
+
 public class AnthropicStreamMessage {
   [ExternalName("usage")] public AnthropicUsage? Usage;
 }
@@ -81,4 +129,9 @@ public class AnthropicStreamDelta {
   [ExternalName("text")] public string? Text;
   [ExternalName("partial_json")] public string? PartialJson;
   [ExternalName("stop_reason")] public string? StopReason;
+  /// A thinking block's summary as it is written, and its signature.
+  [ExternalName("thinking")] public string? Thinking;
+  [ExternalName("signature")] public string? Signature;
+  /// A source the text cites (`citations_delta`).
+  [ExternalName("citation")] public Json? Citation;
 }

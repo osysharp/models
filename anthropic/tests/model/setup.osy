@@ -8,7 +8,7 @@ app.Secrets = [ new Secret("Anthropic") ];
 app.Llm = new LlmSetup {
   Models = [
     new LlmModel { Name = "Desk", Client = new AnthropicClient { ApiKey = Secret.Anthropic }, Model = "claude-haiku-5-5",
-                   Price = new LlmPrice { Input = 0.1m, Output = 0.5m } },
+                   Price = new LlmPrice { Input = 0.1m, Output = 0.5m, WebSearch = 10m } },
     // The same provider told to put a schema in the prompt rather than have Anthropic check it.
     new LlmModel { Name = "Prompted", Client = new AnthropicClient { ApiKey = Secret.Anthropic, NativeStructuredOutput = false },
                    Model = "claude-haiku-5-5" },

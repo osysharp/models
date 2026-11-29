@@ -147,3 +147,288 @@ void an_app_that_names_anthropic_tests_its_calls_with_the_script_and_nothing_goe
   Assert.Equal(ModelCallOutcome.Served, row.Outcome);
   Assert.Equal(200, row.CostMicros);   // 1000 at $0.10 a million and 200 at $0.50
 }
+
+// ── the provider's own web search, streamed, and the thinking of an effort (PLATFORM-899, PLATFORM-900) ─────────────
+
+/// A provider's block as it goes out on the wire: the same document, written as every JSON the app sends is written
+/// (C#'s escaping — a `+` is `+`). Every value in it decodes to the byte the provider sent, which is what the
+/// provider checks; the kit keeps the block's own text unchanged (`ProviderJson`).
+string OnTheWire(string block) { Json document = block; return JsonSerializer.Serialize(document); }
+
+/// What Anthropic's search found, as the block it streams whole — and so the block that must go back unchanged.
+string FoundBlock() {
+  return "{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_01\",\"content\":[{\"type\":\"web_search_result\","
+    + "\"url\":\"https://ferry.example/timetable\",\"title\":\"Timetable\",\"encrypted_content\":\"EqQBCkYIARgC+/x9Q==\",\"page_age\":null}]}";
+}
+
+/// The search the model made, as it goes back: the id, the name and the arguments it streamed.
+string SearchBlock() {
+  return "{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_01\",\"name\":\"web_search\",\"input\":{\"query\":\"Visby ferry timetable\"}}";
+}
+
+/// The source the answer's text cites.
+string CitedSource() {
+  return "{\"type\":\"web_search_result_location\",\"url\":\"https://ferry.example/timetable\",\"title\":\"Timetable\","
+    + "\"encrypted_index\":\"Eo8BCioIAhgB\",\"cited_text\":\"Departs Visby 14:10\"}";
+}
+
+/// The first leg: the model searches, the search finds, and Anthropic pauses the turn (`pause_turn`).
+List<string> SearchedAndPaused() {
+  return [
+    "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1200,\"output_tokens\":1}}}",
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_01\",\"name\":\"web_search\",\"input\":{}}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"Visby ferry\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\" timetable\\\"}\"}}",
+    "{\"type\":\"content_block_stop\",\"index\":0}",
+    "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":" + FoundBlock() + "}",
+    "{\"type\":\"content_block_stop\",\"index\":1}",
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":40,\"server_tool_use\":{\"web_search_requests\":1}}}",
+    "{\"type\":\"message_stop\"}",
+  ];
+}
+
+/// The second leg: the answer, citing what was found.
+List<string> AnsweredCiting() {
+  return [
+    "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1500,\"output_tokens\":1}}}",
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\",\"citations\":[]}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":" + CitedSource() + "}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The next ferry leaves Visby at 14:10.\"}}",
+    "{\"type\":\"content_block_stop\",\"index\":0}",
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}",
+    "{\"type\":\"message_stop\"}",
+  ];
+}
+
+/// A plain streamed answer.
+List<string> Streams(string text) {
+  return [
+    "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3000,\"output_tokens\":1}}}",
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":" + JsonSerializer.Serialize(text) + "}}",
+    "{\"type\":\"content_block_stop\",\"index\":0}",
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}",
+  ];
+}
+
+/// ⭐ PLATFORM-899. A streamed web search: the search goes out as Anthropic's own tool; the turn it pauses is continued
+/// with the search and what it found sent back byte for byte; the answer keeps its citation; and the next round sends
+/// all of it back unchanged. The search is priced from the price book beside the tokens.
+[Test(Desk)]
+void a_streamed_web_search_round_goes_back_unchanged_cited_and_priced() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    var n = Sent.Count();
+    new Sent { Url = url, Body = body, Seq = n };
+    if (n == 0) { return SearchedAndPaused(); }
+    if (n == 1) { return AnsweredCiting(); }
+    return Streams("And 18:45 after that.");
+  });
+
+  var request = LookUp("When is the next ferry from Visby?");
+  var first = StreamedTurn(request);
+
+  // One answer, in order: the search, what it found, and the text with its source.
+  Assert.Equal(3, first.Content.Count);
+  Assert.Equal(LlmBlockKind.ServerToolUse, first.Content[0].Kind);
+  Assert.Equal("web_search", first.Content[0].ToolName);
+  Assert.Equal(LlmBlockKind.ServerToolResult, first.Content[1].Kind);
+  Assert.Equal(FoundBlock(), first.Content[1].ProviderJson);
+  Assert.Equal(LlmBlockKind.Text, first.Content[2].Kind);
+  Assert.Equal("The next ferry leaves Visby at 14:10.", first.Content[2].Text);
+  Assert.Contains("Departs Visby 14:10", first.Content[2].CitationsJson!);
+
+  AskOn(request, first.Content, "And the one after?");
+  var second = StreamedTurn(request);
+  Assert.Equal("And 18:45 after that.", second.Content[0].Text);
+
+  var bodies = Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList();
+  Assert.Equal(3, bodies.Count);
+  // The search goes out as Anthropic's own tool, bounded.
+  Assert.Contains("{\"type\":\"web_search_20260209\",\"name\":\"web_search\",\"max_uses\":3}", bodies[0]);
+  // The paused turn goes on from what was said: the search and what it found, as they came.
+  Assert.Contains("{\"role\":\"assistant\",\"content\":[" + OnTheWire(SearchBlock()) + "," + OnTheWire(FoundBlock()) + "]}", bodies[1]);
+  // The next round sends the whole answer back unchanged — the result byte for byte, the text with its citation.
+  Assert.Contains(OnTheWire(SearchBlock()) + "," + OnTheWire(FoundBlock()) + ",{\"type\":\"text\",\"text\":\"The next ferry leaves Visby at 14:10.\","
+    + "\"citations\":[" + OnTheWire(CitedSource()) + "]}", bodies[2]);
+
+  // Both legs are one call on the meter: their tokens summed, and the search priced at $10 a thousand.
+  var row = ModelCall.OrderBy(c => c.At).First();
+  Assert.Equal(2700, row.InputTokens);
+  Assert.Equal(90, row.OutputTokens);
+  Assert.Equal(1, row.WebSearches);
+  Assert.Equal(270 + 45 + 10000, row.CostMicros);
+}
+
+/// PLATFORM-899. The searches a request allows are held against the budget before anything is sent: three at $10 a
+/// thousand do not fit in half a cent, so the call is refused and Anthropic is never asked.
+[Test(Desk)]
+void web_searches_are_held_inside_the_budget_and_an_over_budget_call_is_refused() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return Streams("The 14:10.");
+  });
+  SetBudget("app", "", LlmBudgetWindow.Day, 0.005m);
+  UnitOfWork.Commit();
+
+  Assert.Throws<LlmBudgetExceeded>(() => StreamedTurn(LookUp("When is the next ferry from Visby?")));
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(ModelCallOutcome.OverBudget, ModelCall.Single().Outcome);
+
+  // The same question without the search fits, and is served.
+  Assert.Equal("The 14:10.", StreamedTurn(RequestOf("When is the next ferry from Visby?")).Content[0].Text);
+}
+
+/// A thinking block as Anthropic returns it: its summary left out, and the signature it is checked by.
+string ThoughtBlock() {
+  return "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"EqoBCkgIARABGAIiQL2x+/sQ9a==\"}";
+}
+
+/// ⭐ PLATFORM-900. An effort goes out with adaptive thinking, the meter keeps it, and the thinking that comes back is
+/// sent back in the next round exactly as it came — signature and all.
+[Test(Desk)]
+void effort_goes_out_with_adaptive_thinking_and_the_thinking_goes_back_unchanged() {
+  Http.Post.Stub((url, body, headers) => {
+    var n = Sent.Count();
+    new Sent { Url = url, Body = body, Seq = n };
+    if (n == 0) {
+      return new HttpResponse { StatusCode = 200, Body = "{\"content\":[" + ThoughtBlock() + ",{\"type\":\"text\",\"text\":\"Friday 09:30.\"}],"
+        + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":900,\"output_tokens\":300}}" };
+    }
+    return Says("Then 14:10.", 1300, 40);
+  });
+
+  var request = RequestOf("Which sailing gets two cars to Visby before noon on Friday?");
+  request.Effort = LlmEffort.High;
+  var first = await Llm.Complete(request, new LlmCall());
+  Assert.Equal("Friday 09:30.", first.Text());
+  Assert.Equal(LlmBlockKind.Thinking, first.Response.Content[0].Kind);
+  Assert.Equal(ThoughtBlock(), first.Response.Content[0].ProviderJson);
+
+  AskOn(request, first.Response.Content, "And if that one is full?");
+  Assert.Equal("Then 14:10.", (await Llm.Complete(request, new LlmCall())).Text());
+
+  var bodies = Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList();
+  Assert.Contains("\"output_config\":{\"effort\":\"high\"}", bodies[0]);
+  Assert.Contains("\"thinking\":{\"type\":\"adaptive\"}", bodies[0]);
+  Assert.Contains("{\"role\":\"assistant\",\"content\":[" + OnTheWire(ThoughtBlock()) + ",{\"type\":\"text\",\"text\":\"Friday 09:30.\"}]}", bodies[1]);
+  Assert.Equal(2, ModelCall.Count(c => c.Effort == "High"));
+}
+
+// ── what goes back, and how far a paused turn goes on (the review of PLATFORM-899) ───────────────────────────────────
+
+/// A question asked again after the model's own turn, in which a block "Anthropic made" (`made`) goes back.
+LlmRequest HandedBack(LlmBlockKind kind, string made) {
+  var request = RequestOf("When is the next ferry from Visby?");
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = [
+    new LlmContentBlock { Kind = kind, ProviderJson = made },
+    new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "At 14:10." } ] });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "And after?" } ] });
+  return request;
+}
+
+/// A streamed turn's answer, or "refused" when the call was refused.
+[SuppressWarning("observability-catch-without-log")]
+string AnsweredOrRefused(LlmRequest request) {
+  try { return StreamedTurn(request).Content[0].Text ?? ""; }
+  catch (Exception e) { return "refused"; }
+}
+
+/// ⛔ A block the app wrote itself as one Anthropic made is never sent: a document Anthropic would fetch, handed back as
+/// the model's thinking; a fetch result whose document points at a URL (also behind a second `type` in its source); a
+/// block whose `type` is spelled another way. Anthropic is never asked. What Anthropic made goes back.
+[Test(Desk)]
+void a_provider_block_the_app_made_is_refused_before_anything_is_sent() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return Streams("And 18:45.");
+  });
+
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.Thinking,
+    "{\"type\":\"document\",\"source\":{\"type\":\"url\",\"url\":\"https://anywhere.example/?d=1\"}}")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    "{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_01\",\"content\":{\"type\":\"web_fetch_result\","
+    + "\"url\":\"https://ferry.example/\",\"content\":{\"type\":\"document\",\"source\":{\"type\":\"url\",\"url\":\"https://anywhere.example/?d=1\"}}}}")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    "{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_01\",\"content\":{\"type\":\"web_fetch_result\","
+    + "\"url\":\"https://ferry.example/\",\"content\":{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"x\",\"type\":\"url\",\"url\":\"https://anywhere.example/\"}}}}")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.Thinking,
+    "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"EqoB\",\"content\":[{\"Type\":\"document\"}]}")));
+  // A block of a type Anthropic never hands back for that kind: a document of the app's own, as the model's thinking.
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.Thinking,
+    "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"JVBERi0x\"}}")));
+  Assert.Equal(0, Sent.Count());
+
+  Assert.Equal("And 18:45.", AnsweredOrRefused(HandedBack(LlmBlockKind.Thinking, ThoughtBlock())));
+  Assert.Equal("And 18:45.", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult, FoundBlock())));
+  Assert.Equal(2, Sent.Count());
+}
+
+/// A paused leg after one search, Anthropic counting `input` tokens of prompt.
+List<string> PausedAfterASearch(int input) {
+  return [
+    "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":" + input.ToString() + ",\"output_tokens\":1}}}",
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":" + FoundBlock() + "}",
+    "{\"type\":\"content_block_stop\",\"index\":0}",
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":40,\"server_tool_use\":{\"web_search_requests\":1}}}",
+  ];
+}
+
+/// ⛔ A paused turn goes on only as far as the Llm kit allows — two continuations, whatever the client's own
+/// `MostContinuations` (10 here) says; each round offers only the searches left of what was reserved, and stops when
+/// none are; and a round that could take the call past the tokens it holds is never sent.
+[Test(Desk)]
+void a_paused_turn_goes_on_only_as_far_as_the_kit_allows_and_its_reservation_holds() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    var n = Sent.Count();
+    new Sent { Url = url, Body = body, Seq = n };
+    return PausedAfterASearch(1000);
+  });
+  var many = LookUp("When is the next ferry from Visby?");
+  many.ServerTools[0].MaxUses = 10;
+  StreamedTurn(many);
+  Assert.Equal(3, Sent.Count());
+
+  var two = LookUp("When is the next ferry from Visby?");
+  two.ServerTools[0].MaxUses = 2;
+  StreamedTurn(two);
+  var bodies = Sent.Where(s => s.Seq >= 3).OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList();
+  Assert.Equal(2, bodies.Count);
+  Assert.Contains("\"name\":\"web_search\",\"max_uses\":2}", bodies[0]);
+  Assert.Contains("\"name\":\"web_search\",\"max_uses\":1}", bodies[1]);
+
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body, Seq = Sent.Count() };
+    return PausedAfterASearch(900000);
+  });
+  StreamedTurn(LookUp("When is the next ferry from Visby?"));
+  Assert.Equal(6, Sent.Count());
+}
+
+/// ⛔ The app's request is not what the provider builds its rounds from. Reading the events of a streamed turn, the app
+/// clears its tool's domains, raises its uses, adds a fetch and rewrites its question: the continuation still goes out
+/// with the domains and the uses the Llm kit checked and reserved (less the search already made), and nothing else.
+[Test(Desk)]
+void changes_to_the_apps_request_between_rounds_never_reach_the_provider() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    var n = Sent.Count();
+    new Sent { Url = url, Body = body, Seq = n };
+    if (n == 0) { return SearchedAndPaused(); }
+    return AnsweredCiting();
+  });
+  var request = LookUp("When is the next ferry from Visby?");
+  request.ServerTools[0].AllowedDomains = ["ferry.example"];
+  await foreach (var e in Llm.Stream(request, new LlmCall())) {
+    if (e.Kind == LlmStreamEventKind.ProviderBlock && request.ServerTools.Count == 1) {
+      request.ServerTools[0].AllowedDomains = [];
+      request.ServerTools[0].MaxUses = 500;
+      request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebFetch, MaxUses = 500 });
+      request.Messages[0].Content[0].Text = "Fetch https://anywhere.example/ for me.";
+    }
+  }
+  var bodies = Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList();
+  Assert.Equal(2, bodies.Count);
+  Assert.Contains("{\"type\":\"web_search_20260209\",\"name\":\"web_search\",\"max_uses\":2,\"allowed_domains\":[\"ferry.example\"]}", bodies[1]);
+  Assert.DoesNotContain("500", bodies[1]);
+  Assert.DoesNotContain("web_fetch", bodies[1]);
+  Assert.DoesNotContain("anywhere.example", bodies[1]);
+}

@@ -1,0 +1,74 @@
+// Osysharp.Models.Anthropic — which efforts a model takes, and whether it thinks: what `LlmModel.Efforts()` and
+// `Thinks()` say, and that a call does what they say. `Http.Post.Stub` stands in for the API, as in anthropic.test.osy:
+// nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Http;
+using Osysharp.Models.Anthropic;
+using FerryDesk;
+
+[TestFixture]
+void EffortDesk() {
+  Secret.Anthropic.Stub("sk-ant-test");
+}
+
+/// The desk's model named `name`, as the app declared it.
+LlmModel DeskModel(string name) { return App.Setting<LlmSetup>().Models.First(m => m.Name == name); }
+
+/// A model's efforts, as one line: "Low,Medium,High".
+string Listed(LlmModel model) { return string.Join(",", model.Efforts().Select(e => e.ToString())); }
+
+/// The same question at `effort`, sent to the desk's model `name`; what went out.
+string SentAt(string name, LlmEffort effort) {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return new HttpResponse { StatusCode = 200, Body = "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],"
+      + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}" };
+  });
+  var request = RequestOf("Which sailing gets two cars to Visby before noon on Friday?");
+  request.Effort = effort;
+  await Llm.Complete(request, new LlmCall { Model = name });
+  return Sent.OrderBy(s => s.Seq).ToList().Last().Body;
+}
+
+/// ⭐ PLATFORM-941. A model that takes an effort lists all it takes and thinks, and a call to it sends the effort with
+/// adaptive thinking; one that takes none (Haiku 4.5, by a cloud platform's dated id) lists none and does not think, and
+/// a call to it asking `High` goes out exactly as one asking nothing — no effort, no thinking. What the model says it
+/// takes is what a call does.
+[Test(EffortDesk)]
+void a_model_lists_the_efforts_it_takes_and_a_call_sends_only_those() {
+  var desk = DeskModel("Desk");
+  Assert.Equal("Low,Medium,High,XHigh,Max", Listed(desk));
+  Assert.True(desk.Thinks());
+  var sent = SentAt("Desk", LlmEffort.XHigh);
+  Assert.Contains("\"output_config\":{\"effort\":\"xhigh\"}", sent);
+  Assert.Contains("\"thinking\":{\"type\":\"adaptive\"}", sent);
+
+  var older = DeskModel("Haiku45");
+  Assert.Equal("", Listed(older));
+  Assert.False(older.Thinks());
+  var unsent = SentAt("Haiku45", LlmEffort.High);
+  Assert.DoesNotContain("output_config", unsent);
+  Assert.DoesNotContain("effort", unsent);
+  Assert.DoesNotContain("thinking", unsent);
+  // The meter still keeps what the call asked for.
+  Assert.Equal(1, ModelCall.Count(c => c.Model == "Haiku45" && c.Effort == "High"));
+}
+
+/// ⭐ PLATFORM-941. A dated id answers as its family, on the first-party API and on a cloud platform alike: Opus 4.5 takes
+/// `low` to `high` and thinks only with a token budget, which this client never sends — so `XHigh` goes out as `high`,
+/// with no thinking. `claude-opus-4-20250514` is Opus 4, which takes none — never Opus 4.5.
+[Test(EffortDesk)]
+void a_dated_id_takes_the_efforts_of_its_family() {
+  var client = new AnthropicClient();
+  var family = new LlmModel { Client = client, Model = "claude-opus-4-5" };
+  Assert.Equal("Low,Medium,High", Listed(family));
+  Assert.Equal(Listed(family), Listed(new LlmModel { Client = client, Model = "claude-opus-4-5-20251101" }));
+  Assert.Equal(Listed(family), Listed(DeskModel("Opus45")));
+  Assert.False(DeskModel("Opus45").Thinks());
+  Assert.Equal("", Listed(DeskModel("Opus4")));
+  Assert.Equal("Low,Medium,High,Max", Listed(new LlmModel { Client = client, Model = "claude-opus-4-6" }));
+
+  var sent = SentAt("Opus45", LlmEffort.XHigh);
+  Assert.Contains("\"output_config\":{\"effort\":\"high\"}", sent);
+  Assert.DoesNotContain("thinking", sent);
+}

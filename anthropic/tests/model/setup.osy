@@ -16,5 +16,7 @@ app.Llm = new LlmSetup {
     new LlmModel { Name = "Opus4", Client = new AnthropicClient { ApiKey = Secret.Anthropic }, Model = "claude-opus-4-20250514" },
     new LlmModel { Name = "Haiku45", Client = new AnthropicClient { ApiKey = Secret.Anthropic },
                    Model = "us.anthropic.claude-haiku-4-5-20251001-v1:0" },
+    // Opus 4.5 by its dated id on Google Cloud: it takes an effort up to `high`, and thinks only with a budget.
+    new LlmModel { Name = "Opus45", Client = new AnthropicClient { ApiKey = Secret.Anthropic }, Model = "claude-opus-4-5@20251101" },
   ],
 };

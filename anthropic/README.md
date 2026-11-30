@@ -59,7 +59,11 @@ a separate decision — see [`Osysharp.LlmRouter`](../llm-router) and [`Osysharp
 | `MostContinuations` | how many times a turn Anthropic paused (`pause_turn`, a long run of its own tools) is continued before the answer stands as it is. 10. |
 
 A request's web search and web fetch (`LlmRequest.ServerTools`) go out as Anthropic's own tools, and its effort
-(`LlmRequest.Effort`) as `output_config.effort` with adaptive thinking. Anthropic's own blocks — a search, what it
+(`LlmRequest.Effort`) as `output_config.effort` with adaptive thinking. Each model says which efforts it takes
+(`LlmModel.Efforts()`) and whether it thinks (`LlmModel.Thinks()`), from Anthropic's table by the model's family, so a
+dated or cloud-platform id answers as its family: every current model takes all five; Opus 4.6 and Sonnet 4.6 have no
+`XHigh`; Opus 4.5 goes up to `High` and is sent no thinking; Sonnet 4.5, Haiku 4.5 and older take none. An effort a model
+does not take goes out as the highest below it that it does, or not at all. Anthropic's own blocks — a search, what it
 found, the model's thinking with its signature — come back whole and go back as they came; see
 [`Osysharp.Llm`](../llm) and `osy docs agent-llm-calls#web-tools`.
 

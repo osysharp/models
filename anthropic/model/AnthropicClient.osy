@@ -411,9 +411,10 @@ public class AnthropicClient : ILlmClient {
     }
 
     // A document of a schema: the answer still arrives as one text block, whose text is the JSON. And the effort, when
-    // the request says one — sent with adaptive thinking, so the model decides how much to think, up to it.
+    // the request says one the model takes (`EffortSent`) — sent with adaptive thinking on a model that has it
+    // (`Thinks`), so the model decides how much to think, up to it.
     var shaped = request.OutputSchemaJson != null && NativeStructuredOutput;
-    var effort = request.Effort == null ? "" : EffortWord(request.Effort!);
+    var effort = EffortSent(request);
     if (shaped) {
       Json schema = request.OutputSchemaJson!;
       if (effort != "") {
@@ -424,7 +425,7 @@ public class AnthropicClient : ILlmClient {
     } else if (effort != "") {
       body.OutputConfig = new { effort = effort };
     }
-    if (effort != "") { body.Thinking = new { type = "adaptive" }; }
+    if (effort != "" && Thinks(request.Model)) { body.Thinking = new { type = "adaptive" }; }
 
     return JsonSerializer.Serialize(body,
       new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });
@@ -446,6 +447,56 @@ public class AnthropicClient : ILlmClient {
       return Document(new { type = type, name = name, max_uses = most, blocked_domains = tool.BlockedDomains });
     }
     return Document(new { type = type, name = name, max_uses = most });
+  }
+
+  /// ⭐ THE EFFORTS A MODEL TAKES, lowest first (`LlmModel.Efforts()`), from Anthropic's table by the model's family
+  /// (`ModelFamily`), so a dated snapshot or a cloud platform's id answers as its family: `claude-opus-4-5-20251101` and
+  /// `claude-opus-4-5@20251101` are Opus 4.5. Opus 4.6 and Sonnet 4.6 have no `xhigh`; Opus 4.5 goes up to `high`; Sonnet
+  /// 4.5, Haiku 4.5 and the models before them take none — Anthropic refuses an effort there. ⛔ THE MODELS WITHOUT ARE THE
+  /// LIST, the closed set of older ones, as `AcceptsSampling`'s is: a model newer than the table (or one not on it) takes
+  /// all five, as the newest do. A request's effort is sent only as this list says (`EffortSent`).
+  public List<LlmEffort> EffortsOf(string model) {
+    var family = ModelFamily(model);
+    if (family == "opus-4-6" || family == "sonnet-4-6") { return [LlmEffort.Low, LlmEffort.Medium, LlmEffort.High, LlmEffort.Max]; }
+    if (family == "opus-4-5") { return [LlmEffort.Low, LlmEffort.Medium, LlmEffort.High]; }
+    if (TakesNoEffort(family)) { return []; }
+    return [LlmEffort.Low, LlmEffort.Medium, LlmEffort.High, LlmEffort.XHigh, LlmEffort.Max];
+  }
+
+  /// Whether a model thinks on a call this client sends (`LlmModel.Thinks()`): adaptive thinking, sent with the effort.
+  /// Every model that takes an effort has it but Opus 4.5, whose thinking takes a token budget (extended thinking) this
+  /// client never sends — so a call there goes out with its effort and no thinking.
+  public bool Thinks(string model) {
+    var family = ModelFamily(model);
+    return family != "opus-4-5" && !TakesNoEffort(family);
+  }
+
+  /// The families that take no effort: Sonnet 4.5, Haiku 4.5, and everything before them.
+  bool TakesNoEffort(string family) {
+    List<string> none = ["sonnet-4-5", "haiku-4-5", "opus-4-1", "opus-4", "opus-4-0", "sonnet-4", "sonnet-4-0"];
+    return none.Contains(family) || family.StartsWith("3-");
+  }
+
+  /// The effort a request goes out with, as Anthropic's word: what it asked when the model takes it (`EffortsOf`), else the
+  /// highest the model takes below it (`XHigh` on Opus 4.6 is `high`). "": none asked, or the model takes none below —
+  /// so a model that takes none is sent exactly what a request without an effort is.
+  string EffortSent(LlmRequest request) {
+    if (request.Effort == null) { return ""; }
+    var asked = EffortRank(request.Effort!);
+    var sent = "";
+    foreach (var effort in EffortsOf(request.Model)) {
+      if (EffortRank(effort) <= asked) { sent = EffortWord(effort); }
+    }
+    return sent;
+  }
+
+  /// An effort's place, lowest first.
+  int EffortRank(LlmEffort effort) {
+    if (effort == LlmEffort.Low) { return 0; }
+    if (effort == LlmEffort.Medium) { return 1; }
+    if (effort == LlmEffort.High) { return 2; }
+    if (effort == LlmEffort.XHigh) { return 3; }
+    return 4;
   }
 
   /// Anthropic's word for an effort.

@@ -66,6 +66,7 @@ public class AnthropicClient : ILlmClient {
         answer.OutputTokens = answer.OutputTokens + usage.OutputTokens;
         answer.CacheCreationTokens = answer.CacheCreationTokens + (usage.CacheCreationInputTokens ?? 0);
         answer.CacheReadTokens = answer.CacheReadTokens + (usage.CacheReadInputTokens ?? 0);
+        answer.CacheCreationHourTokens = answer.CacheCreationHourTokens + HourWrites(usage);
         if (usage.ServerToolUse != null) {
           answer.WebSearches = answer.WebSearches + (usage.ServerToolUse!.WebSearchRequests ?? 0);
           answer.WebFetches = answer.WebFetches + (usage.ServerToolUse!.WebFetchRequests ?? 0);
@@ -78,6 +79,13 @@ public class AnthropicClient : ILlmClient {
         && MayGoOn(request, legs, used, legPrompt + legAnswer, answer.WebSearches, answer.WebFetches);
     }
     return answer;
+  }
+
+  /// Of a leg's cache writes, those that last an hour (`usage.cache_creation.ephemeral_1h_input_tokens`). 0 when Anthropic
+  /// does not break them down: then every write was for five minutes, its default.
+  int HourWrites(AnthropicUsage usage) {
+    if (usage.CacheCreation == null) { return 0; }
+    return usage.CacheCreation!.HourTokens ?? 0;
   }
 
   /// ⛔ WHETHER A PAUSED TURN IS CONTINUED: never past the continuations the Llm kit allows this call
@@ -142,6 +150,7 @@ public class AnthropicClient : ILlmClient {
     var outputTokens = 0;
     var cacheCreation = 0;
     var cacheRead = 0;
+    var cacheHour = 0;
     var searches = 0;
     var fetches = 0;
     List<LlmContentBlock> content = [];
@@ -154,6 +163,7 @@ public class AnthropicClient : ILlmClient {
       var legOutput = 0;
       var legCacheCreation = 0;
       var legCacheRead = 0;
+      var legCacheHour = 0;
       var legSearches = 0;
       var legFetches = 0;
       stopped = "";
@@ -180,6 +190,7 @@ public class AnthropicClient : ILlmClient {
             legInput = start.InputTokens;
             legCacheCreation = start.CacheCreationInputTokens ?? 0;
             legCacheRead = start.CacheReadInputTokens ?? 0;
+            legCacheHour = HourWrites(start);
           }
         } else if (e.Type == "content_block_start") {
           var opened = e.ContentBlock;
@@ -267,6 +278,7 @@ public class AnthropicClient : ILlmClient {
             if (e.Usage.InputTokens > 0) { legInput = e.Usage.InputTokens; }
             if (e.Usage.CacheCreationInputTokens != null) { legCacheCreation = e.Usage.CacheCreationInputTokens ?? 0; }
             if (e.Usage.CacheReadInputTokens != null) { legCacheRead = e.Usage.CacheReadInputTokens ?? 0; }
+            if (e.Usage.CacheCreation != null) { legCacheHour = HourWrites(e.Usage); }
             if (e.Usage.ServerToolUse != null) {
               legSearches = e.Usage.ServerToolUse!.WebSearchRequests ?? 0;
               legFetches = e.Usage.ServerToolUse!.WebFetchRequests ?? 0;
@@ -281,6 +293,7 @@ public class AnthropicClient : ILlmClient {
       outputTokens = outputTokens + legOutput;
       cacheCreation = cacheCreation + legCacheCreation;
       cacheRead = cacheRead + legCacheRead;
+      cacheHour = cacheHour + legCacheHour;
       searches = searches + legSearches;
       fetches = fetches + legFetches;
       legs = legs + 1;
@@ -298,6 +311,7 @@ public class AnthropicClient : ILlmClient {
         OutputTokens = outputTokens,
         CacheCreationTokens = cacheCreation,
         CacheReadTokens = cacheRead,
+        CacheCreationHourTokens = cacheHour,
         WebSearches = searches,
         WebFetches = fetches,
         Content = content,
@@ -348,7 +362,7 @@ public class AnthropicClient : ILlmClient {
         Json schema = t.InputSchemaJson;
         if (cacheThis) {
           declared.Add(Document(new { name = t.Name, description = t.Description, input_schema = schema,
-                             cache_control = new { type = "ephemeral" } }));
+                             cache_control = CacheControl(request.CacheToolsLifetime) }));
         } else {
           declared.Add(Document(new { name = t.Name, description = t.Description, input_schema = schema }));
         }
@@ -443,7 +457,7 @@ public class AnthropicClient : ILlmClient {
         // A text that cites its sources goes back with them — only in the model's own turn, and only as citations.
         Json cites = Checked(message, b, b.CitationsJson!);
         if (last) {
-          content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites, cache_control = new { type = "ephemeral" } }));
+          content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites, cache_control = CacheControl(message.CacheLifetime) }));
         } else {
           content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites }));
         }
@@ -456,36 +470,36 @@ public class AnthropicClient : ILlmClient {
         content.Add(ProvidersOwn(message, b));
       } else if (b.Kind == LlmBlockKind.Text) {
         if (last) {
-          content.Add(Document(new { type = "text", text = b.Text ?? "", cache_control = new { type = "ephemeral" } }));
+          content.Add(Document(new { type = "text", text = b.Text ?? "", cache_control = CacheControl(message.CacheLifetime) }));
         } else {
           content.Add(Document(new { type = "text", text = b.Text ?? "" }));
         }
       } else if (b.Kind == LlmBlockKind.Image) {
         var source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" };
-        if (last) { content.Add(Document(new { type = "image", source = source, cache_control = new { type = "ephemeral" } })); }
+        if (last) { content.Add(Document(new { type = "image", source = source, cache_control = CacheControl(message.CacheLifetime) })); }
         else { content.Add(Document(new { type = "image", source = source })); }
       } else if (b.Kind == LlmBlockKind.Document) {
         var source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" };
-        if (last) { content.Add(Document(new { type = "document", source = source, cache_control = new { type = "ephemeral" } })); }
+        if (last) { content.Add(Document(new { type = "document", source = source, cache_control = CacheControl(message.CacheLifetime) })); }
         else { content.Add(Document(new { type = "document", source = source })); }
       } else if (b.Kind == LlmBlockKind.ToolUse) {
         Json arguments = b.InputJson ?? "{}";
         if (last) {
           content.Add(Document(new { type = "tool_use", id = b.ToolUseId ?? "", name = b.ToolName ?? "", input = arguments,
-                            cache_control = new { type = "ephemeral" } }));
+                            cache_control = CacheControl(message.CacheLifetime) }));
         } else {
           content.Add(Document(new { type = "tool_use", id = b.ToolUseId ?? "", name = b.ToolName ?? "", input = arguments }));
         }
       } else if (b.Kind == LlmBlockKind.ToolResult) {
         if (b.IsError && last) {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "",
-                            is_error = true, cache_control = new { type = "ephemeral" } }));
+                            is_error = true, cache_control = CacheControl(message.CacheLifetime) }));
         } else if (b.IsError) {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "",
                             content = b.ResultJson ?? "", is_error = true }));
         } else if (last) {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "",
-                            cache_control = new { type = "ephemeral" } }));
+                            cache_control = CacheControl(message.CacheLifetime) }));
         } else {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "" }));
         }
@@ -557,10 +571,8 @@ public class AnthropicClient : ILlmClient {
     return checkedJson;
   }
 
-  /// The system prompt. `SystemSegments` wins when it is set — that is the seam's rule — and a breakpoint is placed at
-  /// the end of each CACHEABLE stability tier once enough has accumulated to be worth caching. Anthropic will not
-  /// cache a prefix below its minimum, so a breakpoint placed too early is a request that fails rather than one that
-  /// merely misses.
+  /// The system prompt. `SystemSegments` wins when it is set — that is the seam's rule. See `SystemBlocks` for where its
+  /// cache breakpoints go.
   /// ⚑ ALWAYS THE BLOCK-ARRAY FORM, even for a plain prompt. Anthropic accepts `system` either as a string or as an
   /// array of text blocks, and using one shape for both means the key has ONE type — where two would need the request
   /// body branched again, on an axis that changes nothing about the call.
@@ -573,6 +585,16 @@ public class AnthropicClient : ILlmClient {
     return blocks;
   }
 
+  /// ⭐ THE SYSTEM PROMPT'S CACHE BREAKPOINTS. A segment that asks for one (`LlmSystemSegment.CacheBreakpoint`) carries it,
+  /// whatever its length. The end of each CACHEABLE stability tier (`AgentLevel`, `EntityLevel`) carries one when what it
+  /// covers is long enough for this model to cache, and a slot of the four is left once the request's own are counted.
+  /// Each lasts its segment's `CacheLifetime`.
+  ///
+  /// ⚑ WHAT IT COVERS IS THE WHOLE PREFIX: the tools first, then the system prompt up to this segment — a short system
+  /// prompt after a long list of tools is cached with them. Counted at four characters a token (the Llm kit's own
+  /// estimate), against the model's own minimum (`MinimumCacheable`). Anthropic accepts a breakpoint over less, and
+  /// caches nothing there: so a tier's end is left unmarked below it, and a segment's own breakpoint is sent as asked —
+  /// the count here is an estimate, Anthropic's is the one that decides.
   List<Json> SystemBlocks(LlmRequest request) {
     List<Json> blocks = [];
     if (request.SystemSegments.Count == 0) {
@@ -580,22 +602,60 @@ public class AnthropicClient : ILlmClient {
       return blocks;
     }
 
-    var accumulated = 0;
+    // The four slots, less the ones the request asks for itself: what the ends of tiers may take.
+    var asked = (request.CacheTools && request.Tools.Count > 0 ? 1 : 0)
+      + request.SystemSegments.Count(s => s.CacheBreakpoint) + request.Messages.Count(m => m.CacheBreakpoint);
+    var left = 4 - asked;
+    var minimum = MinimumCacheable(request.Model);
+    var covered = ToolsLength(request);
     var index = 0;
     foreach (var segment in request.SystemSegments) {
-      // A rough token estimate, and roughness is fine: it only decides whether a breakpoint is worth placing.
-      accumulated = accumulated + segment.Content.Length / 4;
+      covered = covered + segment.Content.Length;
       var lastInTier = index == request.SystemSegments.Count - 1
         || request.SystemSegments[index + 1].Stability != segment.Stability;
-      var cacheThis = lastInTier && segment.Stability != LlmCacheStability.TurnLevel && accumulated >= 1024;
-      if (cacheThis) {
-        blocks.Add(Document(new { type = "text", text = segment.Content, cache_control = new { type = "ephemeral" } }));
+      var tierEnd = !segment.CacheBreakpoint && lastInTier && segment.Stability != LlmCacheStability.TurnLevel
+        && covered / 4 >= minimum && left > 0;
+      if (tierEnd) { left = left - 1; }
+      if (segment.CacheBreakpoint || tierEnd) {
+        blocks.Add(Document(new { type = "text", text = segment.Content, cache_control = CacheControl(segment.CacheLifetime) }));
       } else {
         blocks.Add(Document(new { type = "text", text = segment.Content }));
       }
       index = index + 1;
     }
     return blocks;
+  }
+
+  /// The characters of the tools as they go out ahead of the system prompt: the app's (name, description, schema) and the
+  /// provider's own (a few words each).
+  int ToolsLength(LlmRequest request) {
+    var length = 0;
+    foreach (var t in request.Tools) { length = length + t.Name.Length + t.Description.Length + t.InputSchemaJson.Length; }
+    return length + request.ServerTools.Count * 60;
+  }
+
+  /// ⭐ THE SHORTEST PREFIX ANTHROPIC CACHES on a model, in tokens — from Anthropic's prompt-caching table. A breakpoint over
+  /// less is accepted and caches nothing. The newest models first, so `claude-sonnet-5-5` (512) is not read as
+  /// `claude-sonnet-5` (1024); prefixes, so a dated snapshot matches its model. A model not on the table: 512, the newest
+  /// models' minimum — a breakpoint placed below a model's minimum costs only its slot.
+  int MinimumCacheable(string model) {
+    List<string> at512 = ["claude-opus-5", "claude-fable-5", "claude-mythos-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+    List<string> at4096 = ["claude-opus-4-6", "claude-opus-4-5", "claude-haiku-4-5"];
+    List<string> at2048 = ["claude-opus-4-7", "claude-mythos-preview", "claude-3-5-haiku", "claude-haiku-3-5"];
+    List<string> at1024 = ["claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-opus-4-1",
+                           "claude-opus-4-0", "claude-opus-4-2", "claude-sonnet-4-0", "claude-sonnet-4-2"];
+    foreach (var prefix in at512) { if (model.StartsWith(prefix)) { return 512; } }
+    foreach (var prefix in at4096) { if (model.StartsWith(prefix)) { return 4096; } }
+    foreach (var prefix in at2048) { if (model.StartsWith(prefix)) { return 2048; } }
+    foreach (var prefix in at1024) { if (model.StartsWith(prefix)) { return 1024; } }
+    return 512;
+  }
+
+  /// A breakpoint as Anthropic takes it: `{"type":"ephemeral"}` for its default of five minutes, with `"ttl":"1h"` for an
+  /// hour.
+  Json CacheControl(LlmCacheLifetime lifetime) {
+    if (lifetime == LlmCacheLifetime.OneHour) { return Document(new { type = "ephemeral", ttl = "1h" }); }
+    return Document(new { type = "ephemeral" });
   }
 
   /// Why the model stopped. A turn still paused after `MostContinuations` (`pause_turn`) ends as it stands.

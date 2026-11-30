@@ -1,0 +1,171 @@
+// Osysharp.Models.Anthropic — where the prompt cache's breakpoints go on the wire, how long they last, and what a write
+// that lasts an hour costs. `Http.Post.Stub` stands in for the API, as in anthropic.test.osy: nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Http;
+using FerryDesk;
+
+[TestFixture]
+void CachingDesk() {
+  Secret.Anthropic.Stub("sk-ant-test");
+}
+
+/// Anthropic's answer, with the cache writes it reports: `fiveMinutes` and `hour` tokens, by how long they last.
+HttpResponse SaysAfterWriting(string text, int fiveMinutes, int hour) {
+  return new HttpResponse { StatusCode = 200, Body =
+    "{\"content\":[{\"type\":\"text\",\"text\":" + JsonSerializer.Serialize(text) + "}],\"stop_reason\":\"end_turn\","
+    + "\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"cache_read_input_tokens\":0,"
+    + "\"cache_creation_input_tokens\":" + (fiveMinutes + hour).ToString() + ","
+    + "\"cache_creation\":{\"ephemeral_5m_input_tokens\":" + fiveMinutes.ToString() + ",\"ephemeral_1h_input_tokens\":" + hour.ToString() + "}}}" };
+}
+
+/// What was sent, in order.
+List<string> Bodies() { return Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList(); }
+
+/// One call of the request, answered.
+LlmResult Asked(LlmRequest request) { return await Llm.Complete(request, new LlmCall()); }
+
+/// A request for the desk: its standing prompt as one `AgentLevel` segment, a question, and — with `tools` — the
+/// timetable tools, whose schemas are long.
+LlmRequest DeskRequest(string standing, bool tools) {
+  var request = new LlmRequest();
+  request.SystemSegments.Add(new LlmSystemSegment { Content = standing, Stability = LlmCacheStability.AgentLevel });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "Next ferry from Visby?" } ] });
+  if (tools) {
+    foreach (var name in ["next_sailing", "fares", "cabins"]) {
+      var properties = "";
+      for (var i = 0; i < 40; i++) {
+        properties = properties + (i == 0 ? "" : ",") + "\"field_" + i.ToString() + "\":{\"type\":\"string\",\"description\":\"One of the details a traveller may give.\"}";
+      }
+      request.Tools.Add(new LlmToolDefinition { Name = name, Description = "What the timetable says about " + name + ".",
+        InputSchemaJson = "{\"type\":\"object\",\"properties\":{" + properties + "}}" });
+    }
+  }
+  return request;
+}
+
+/// About `tokens` tokens of standing prompt, at four characters a token.
+string Standing(int tokens) {
+  var text = "You answer travellers of a ferry line. ";
+  while (text.Length < tokens * 4) { text = text + "Say the harbour, the time and the quay. "; }
+  return text;
+}
+
+/// ⭐ A short system prompt after a long list of tools is cached with them: the breakpoint at the end of its tier counts
+/// the tools ahead of it, against the model's own minimum (512 tokens on claude-haiku-5-5). Alone, the same prompt is
+/// below that minimum, and its tier's end carries nothing.
+[Test(CachingDesk)]
+void a_short_system_prompt_after_a_long_tool_list_carries_its_breakpoint() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return SaysAfterWriting("The 14:10.", 0, 0);
+  });
+  var standing = Standing(400);
+  await Llm.Complete(DeskRequest(standing, true), new LlmCall());
+  await Llm.Complete(DeskRequest(standing, false), new LlmCall());
+  var bodies = Bodies();
+
+  Assert.Contains("{\"type\":\"text\",\"text\":" + JsonSerializer.Serialize(standing) + ",\"cache_control\":{\"type\":\"ephemeral\"}}", bodies[0]);
+  Assert.DoesNotContain("cache_control", bodies[1]);
+}
+
+/// ⭐ A segment that asks for a breakpoint (`LlmSystemSegment.CacheBreakpoint`) carries one however short it is — the
+/// provider's own count decides whether it caches — and a segment that asks for none, in the middle of its tier, carries
+/// none.
+[Test(CachingDesk)]
+void a_segment_that_asks_for_a_breakpoint_carries_it_however_short() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return SaysAfterWriting("The 14:10.", 0, 0);
+  });
+  var request = DeskRequest("You answer travellers of a ferry line.", false);
+  request.SystemSegments[0].CacheBreakpoint = true;
+  request.SystemSegments.Add(new LlmSystemSegment { Content = "Today the Visby line runs late.", Stability = LlmCacheStability.AgentLevel });
+  request.SystemSegments.Add(new LlmSystemSegment { Content = "The traveller is on the 14:10.", Stability = LlmCacheStability.TurnLevel });
+  await Llm.Complete(request, new LlmCall());
+  var body = Bodies()[0];
+
+  Assert.Contains("{\"type\":\"text\",\"text\":\"You answer travellers of a ferry line.\",\"cache_control\":{\"type\":\"ephemeral\"}}", body);
+  Assert.Contains("{\"type\":\"text\",\"text\":\"Today the Visby line runs late.\"}", body);
+  Assert.Contains("{\"type\":\"text\",\"text\":\"The traveller is on the 14:10.\"}", body);
+}
+
+/// ⭐ A breakpoint that lasts an hour goes out with Anthropic's `"ttl":"1h"` — on the tools, a segment and a message alike —
+/// and one that lasts five minutes, Anthropic's default, with none.
+[Test(CachingDesk)]
+void an_hours_breakpoint_goes_out_with_its_ttl() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return SaysAfterWriting("The 14:10.", 0, 0);
+  });
+  var request = DeskRequest("You answer travellers of a ferry line.", true);
+  request.CacheTools = true;
+  request.CacheToolsLifetime = LlmCacheLifetime.OneHour;
+  request.SystemSegments[0].CacheBreakpoint = true;
+  request.SystemSegments[0].CacheLifetime = LlmCacheLifetime.OneHour;
+  request.Messages[0].CacheBreakpoint = true;
+  request.Messages[0].CacheLifetime = LlmCacheLifetime.OneHour;
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "From Visby?" } ] });
+  request.Messages.Add(new LlmMessage { Role = "user", CacheBreakpoint = true,
+    Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "Yes, today." } ] });
+  await Llm.Complete(request, new LlmCall());
+  var body = Bodies()[0];
+
+  var hour = "\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}";
+  // After the last tool: its schema's last field, the schema and the tool close, and the tools end.
+  Assert.Contains("\"field_39\":{\"type\":\"string\",\"description\":\"One of the details a traveller may give.\"}}}," + hour + "}]", body);
+  Assert.Contains("{\"type\":\"text\",\"text\":\"You answer travellers of a ferry line.\"," + hour + "}", body);
+  Assert.Contains("{\"type\":\"text\",\"text\":\"Next ferry from Visby?\"," + hour + "}", body);
+  Assert.Contains("{\"type\":\"text\",\"text\":\"Yes, today.\",\"cache_control\":{\"type\":\"ephemeral\"}}", body);
+  Assert.Equal(3, body.Split("\"ttl\":\"1h\"").Length - 1);
+}
+
+/// ⛔ An hour's breakpoint after a five minutes' one, in the order a request is read, is refused before anything is
+/// sent, saying which two — Anthropic would answer it with an error. So are more than four breakpoints.
+[Test(CachingDesk)]
+void mixed_lifetimes_in_the_wrong_order_are_refused_before_anything_is_sent() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return SaysAfterWriting("The 14:10.", 0, 0);
+  });
+  var request = DeskRequest("You answer travellers of a ferry line.", false);
+  request.SystemSegments[0].CacheBreakpoint = true;                          // five minutes
+  request.Messages[0].CacheBreakpoint = true;
+  request.Messages[0].CacheLifetime = LlmCacheLifetime.OneHour;              // an hour, after it
+  var refused = Assert.Throws<ArgumentException>(() => Asked(request));
+  Assert.Contains("The breakpoint on message 1 lasts an hour and comes after the breakpoint ending system segment 1, which lasts five minutes", refused.Message);
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(0, ModelCall.Count());
+
+  // The same two in the right order go out.
+  request.SystemSegments[0].CacheLifetime = LlmCacheLifetime.OneHour;
+  await Llm.Complete(request, new LlmCall());
+  Assert.Equal(1, Sent.Count());
+}
+
+/// ⭐ A write that lasts an hour is priced at the price book's hour price, the rest at the five-minute one; the meter row
+/// keeps both counts; and a request that may write an hour's entry is reserved at the hour's price for its prompt.
+[Test(CachingDesk)]
+void a_one_hour_cache_write_is_priced_at_its_rate() {
+  // Dollars a million: input 1, output 5, read 0.10, a five-minute write 1.25, an hour's 2.
+  SetModelPrice("Desk", 1m, 5m, 0.1m, 1.25m, null, 0, 0, 2m);
+  UnitOfWork.Commit();
+  Http.Post.Stub((url, body, headers) => SaysAfterWriting("The 14:10.", 1000, 2000));
+  var hour = DeskRequest("You answer travellers of a ferry line.", false);
+  hour.SystemSegments[0].CacheBreakpoint = true;
+  hour.SystemSegments[0].CacheLifetime = LlmCacheLifetime.OneHour;
+  hour.MaxTokens = 1;
+  await Llm.Complete(hour, new LlmCall());
+
+  var row = ModelCall.Single();
+  Assert.Equal(3000, row.CacheWriteTokens);
+  Assert.Equal(2000, row.CacheWriteHourTokens);
+  // 100 × 1 + 10 × 5 + 1000 × 1.25 + 2000 × 2 = 5400 millionths of a dollar.
+  Assert.Equal(5400, row.CostMicros);
+
+  // Reserved: the prompt at the hour's price (2) where the same request with no breakpoint is reserved at input (1).
+  var plain = new LlmRequest { SystemPrompt = "You answer travellers of a ferry line.", MaxTokens = 1 };
+  plain.Messages.Add(hour.Messages[0]);
+  await Llm.Complete(plain, new LlmCall());
+  var plainRow = ModelCall.Single(c => c.Call != row.Call);
+  Assert.Equal(2 * (plainRow.ReservedMicros - 5), row.ReservedMicros - 5);
+}

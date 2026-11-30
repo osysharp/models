@@ -92,8 +92,16 @@ public class AnthropicUsage {
   [ExternalName("output_tokens")] public int OutputTokens;
   [ExternalName("cache_creation_input_tokens")] public int? CacheCreationInputTokens;
   [ExternalName("cache_read_input_tokens")] public int? CacheReadInputTokens;
+  /// The cache writes by how long they last: what `cache_creation_input_tokens` adds up.
+  [ExternalName("cache_creation")] public AnthropicCacheCreation? CacheCreation;
   /// How many times its own tools ran.
   [ExternalName("server_tool_use")] public AnthropicServerToolUsage? ServerToolUse;
+}
+
+/// The tokens written to the cache, by how long they last. The meter prices an hour's at its own price.
+public class AnthropicCacheCreation {
+  [ExternalName("ephemeral_5m_input_tokens")] public int? FiveMinuteTokens;
+  [ExternalName("ephemeral_1h_input_tokens")] public int? HourTokens;
 }
 
 /// The uses of Anthropic's own tools in one answer. The meter prices them from the price book.

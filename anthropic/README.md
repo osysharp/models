@@ -65,11 +65,18 @@ found, the model's thinking with its signature — come back whole and go back a
 
 ## What it does, and what it deliberately does not
 
-- **Prompt caching.** A breakpoint is placed at the end of each cacheable stability tier of the system prompt, and on
-  the last tool when the request asks for it, and on the last cacheable block of a message marked
+- **Prompt caching.** A breakpoint goes on the last tool when the request asks for it (`CacheTools`), on a system segment
+  that asks for one (`LlmSystemSegment.CacheBreakpoint`), and on the last cacheable block of a message marked
   `LlmMessage.CacheBreakpoint` (text, image, document, tool call or tool result; never a thinking block or one of the
-  provider's own). All are hints on the request — a provider without prompt caching ignores them correctly — and this
-  one honours them. Anthropic takes at most four breakpoints a request; the agents kit keeps its work inside that.
+  provider's own). The end of each cacheable stability tier of the system prompt carries one too, in a slot the request
+  leaves, when what it covers — the tools first, then the system prompt up to there — is at least the model's own
+  minimum: 512 tokens on the newest models, up to 4096 on some older ones (Anthropic's prompt-caching table). Anthropic
+  accepts a breakpoint below the minimum and caches nothing there. Each lasts five minutes, Anthropic's default
+  (`{"type":"ephemeral"}`), or an hour (`LlmCacheLifetime.OneHour`, sent as `"ttl":"1h"`); the Llm kit refuses a request
+  whose hour-long breakpoints do not all come before its five-minute ones. Usage reports the hour's writes apart
+  (`cache_creation.ephemeral_1h_input_tokens`), and the meter prices them at `LlmPrice.CacheWriteHour`. All are hints on
+  the request — a provider without prompt caching ignores them correctly — and this one honours them. Anthropic takes at
+  most four breakpoints a request; the Llm kit refuses more, and the agents kit keeps its work inside that.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
   `Llm.Decide<T>` set), it goes out as `output_config.format` of type `json_schema`. The answer comes back as one text
   block whose text is the JSON.
@@ -100,6 +107,9 @@ cover: the address, key header and body of a plain question (and what is absent 
 the meter's tokens and cost; a typed value asked for through `output_config.format`, and through the system prompt with
 `NativeStructuredOutput = false`; a tool call read back, with `tool_choice` as sent for `Auto`, `Any`, `None` and
 `Named`; and a 529 answer surfacing as the provider's failure and landing on the meter as a failed call.
+`tests/caching.test.osy` covers where the cache breakpoints go and how long they last: a short system prompt after a
+long tool list, a segment's own breakpoint, `"ttl":"1h"` on the tools, a segment and a message, lifetimes in the wrong
+order refused before anything is sent, and an hour's write priced and reserved at its rate.
 
 ```
 osy test kits/anthropic/tests
@@ -150,6 +160,29 @@ using Osysharp.Llm;
 using Osysharp.Http;
 using FerryDesk;
 
+[Test(CachingDesk)]
+void a_short_system_prompt_after_a_long_tool_list_carries_its_breakpoint() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return SaysAfterWriting("The 14:10.", 0, 0);
+  });
+  var standing = Standing(400);
+  await Llm.Complete(DeskRequest(standing, true), new LlmCall());
+  await Llm.Complete(DeskRequest(standing, false), new LlmCall());
+  var bodies = Bodies();
+
+  Assert.Contains("{\"type\":\"text\",\"text\":" + JsonSerializer.Serialize(standing) + ",\"cache_control\":{\"type\":\"ephemeral\"}}", bodies[0]);
+  Assert.DoesNotContain("cache_control", bodies[1]);
+}
+```
+
+From [`tests/caching.test.osy`](tests/caching.test.osy).
+
+```osy
+using Osysharp.Llm;
+using Osysharp.Http;
+using FerryDesk;
+
 [Test(Desk)]
 void a_typed_value_is_asked_for_as_anthropics_own_output_format_and_read_from_the_text_block() {
   Http.Post.Stub((url, body, headers) => {
@@ -166,27 +199,6 @@ void a_typed_value_is_asked_for_as_anthropics_own_output_format_and_read_from_th
   Assert.Contains("\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{", body);
   Assert.Contains("\"Passengers\"", body);
   Assert.Contains("Whether they bring a car.", body);
-}
-```
-
-From [`tests/anthropic.test.osy`](tests/anthropic.test.osy).
-
-```osy
-using Osysharp.Llm;
-using Osysharp.Http;
-using FerryDesk;
-
-[Test(Desk)]
-void told_to_the_schema_goes_into_the_prompt_instead() {
-  Http.Post.Stub((url, body, headers) => {
-    new Sent { Body = body, Seq = Sent.Count() };
-    return Says("{\"From\":\"Visby\",\"To\":\"Oskarshamn\",\"Passengers\":1,\"WithCar\":false}", 900, 60);
-  });
-  Assert.Equal("Oskarshamn", ReadCrossing("Just me, Visby to Oskarshamn.", "Prompted").To);
-  var body = Sent.Single().Body;
-  Assert.DoesNotContain("output_config", body);
-  Assert.Contains("Answer with one JSON document of this schema", body);
-  Assert.Contains("Passengers", body);
 }
 ```
 

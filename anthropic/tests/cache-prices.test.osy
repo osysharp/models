@@ -1,0 +1,93 @@
+// Osysharp.Models.Anthropic — what the prompt cache's writes are settled at: when Anthropic does not say how long they
+// last, and when the price book does not say what they cost. `Http.Post.Stub` and `Http.StreamEvents.Stub` stand in for
+// the API, as in anthropic.test.osy: nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Http;
+using FerryDesk;
+
+[TestFixture]
+void PricedDesk() {
+  Secret.Anthropic.Stub("sk-ant-test");
+}
+
+/// Anthropic's answer after writing `writes` tokens to the cache, without saying how long they last (no
+/// `cache_creation`), as a whole answer and as a stream.
+HttpResponse WroteWithoutSayingHowLong(int writes) {
+  return new HttpResponse { StatusCode = 200, Body =
+    "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],\"stop_reason\":\"end_turn\","
+    + "\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"cache_read_input_tokens\":0,"
+    + "\"cache_creation_input_tokens\":" + writes.ToString() + "}}" };
+}
+List<string> StreamedWithoutSayingHowLong(int writes) {
+  return [
+    "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1,\"cache_creation_input_tokens\":"
+      + writes.ToString() + "}}}",
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The 14:10.\"}}",
+    "{\"type\":\"content_block_stop\",\"index\":0}",
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}",
+  ];
+}
+
+/// Anthropic's answer after writing `writes` tokens to the cache for five minutes, saying so.
+HttpResponse WroteForFiveMinutes(int writes) {
+  return new HttpResponse { StatusCode = 200, Body =
+    "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],\"stop_reason\":\"end_turn\","
+    + "\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"cache_read_input_tokens\":0,"
+    + "\"cache_creation_input_tokens\":" + writes.ToString() + ","
+    + "\"cache_creation\":{\"ephemeral_5m_input_tokens\":" + writes.ToString() + ",\"ephemeral_1h_input_tokens\":0}}}" };
+}
+
+/// A question for the desk, its standing prompt asking for a breakpoint that lasts `lifetime`.
+LlmRequest Marked(LlmCacheLifetime lifetime) {
+  var request = new LlmRequest();
+  request.SystemSegments.Add(new LlmSystemSegment { Content = "You answer travellers of a ferry line.",
+    Stability = LlmCacheStability.AgentLevel, CacheBreakpoint = true, CacheLifetime = lifetime });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "Next ferry from Visby?" } ] });
+  request.MaxTokens = 1;
+  return request;
+}
+
+/// ⛔ Writes Anthropic reports without saying how long they last are never settled below what it may bill: a request
+/// that sent a breakpoint lasting an hour has every write priced as an hour's, whole or streamed; one that sent only
+/// five minutes' breakpoints, as five minutes'.
+[Test(PricedDesk)]
+void writes_reported_without_how_long_they_last_are_settled_at_the_hours_rate_when_an_hour_was_sent() {
+  // Dollars a million: input 1, output 5, read 0.10, a five-minute write 1.25, an hour's 2.
+  SetModelPrice("Desk", 1m, 5m, 0.1m, 1.25m, null, 0, 0, 2m);
+  UnitOfWork.Commit();
+  Http.Post.Stub((url, body, headers) => WroteWithoutSayingHowLong(3000));
+
+  var hour = await Llm.Complete(Marked(LlmCacheLifetime.OneHour), new LlmCall());
+  Assert.Equal(3000, hour.Response.CacheCreationHourTokens);
+  var hourRow = ModelCall.Single(c => c.Call == hour.Call);
+  Assert.Equal(3000, hourRow.CacheWriteHourTokens);
+  Assert.Equal(6150, hourRow.CostMicros);                     // 100 × 1 + 10 × 5 + 3000 × 2
+
+  var five = await Llm.Complete(Marked(LlmCacheLifetime.FiveMinutes), new LlmCall());
+  var fiveRow = ModelCall.Single(c => c.Call == five.Call);
+  Assert.Equal(0, fiveRow.CacheWriteHourTokens);
+  Assert.Equal(3900, fiveRow.CostMicros);                     // 100 × 1 + 10 × 5 + 3000 × 1.25
+
+  Http.StreamEvents.Stub((url, body, headers) => StreamedWithoutSayingHowLong(3000));
+  var streamed = StreamedTurn(Marked(LlmCacheLifetime.OneHour));
+  Assert.Equal(3000, streamed.CacheCreationHourTokens);
+}
+
+/// ⭐ A cache write with no price of its own is priced at Anthropic's rate, 1.25 times input for five minutes — from
+/// the model's declared price and from a price-book row set without one — never at the input price below it.
+[Test(PricedDesk)]
+void a_write_with_no_price_of_its_own_is_priced_at_anthropics_rate() {
+  Http.Post.Stub((url, body, headers) => WroteForFiveMinutes(4000));
+
+  // Declared: input 0.1, output 0.5 a million.
+  var declared = await Llm.Complete(Marked(LlmCacheLifetime.FiveMinutes), new LlmCall());
+  Assert.Equal(515, ModelCall.Single(c => c.Call == declared.Call).CostMicros);   // 100 × 0.1 + 10 × 0.5 + 4000 × 0.125
+
+  SetModelPrice("Desk", 1m, 5m);
+  UnitOfWork.Commit();
+  Assert.Equal(1.25m, ModelPrice.Single().CacheWrite);
+  Assert.Equal(2m, ModelPrice.Single().CacheWriteHour);
+  var booked = await Llm.Complete(Marked(LlmCacheLifetime.FiveMinutes), new LlmCall());
+  Assert.Equal(5150, ModelCall.Single(c => c.Call == booked.Call).CostMicros);   // 100 × 1 + 10 × 5 + 4000 × 1.25
+}

@@ -70,11 +70,15 @@ found, the model's thinking with its signature — come back whole and go back a
   `LlmMessage.CacheBreakpoint` (text, image, document, tool call or tool result; never a thinking block or one of the
   provider's own). The end of each cacheable stability tier of the system prompt carries one too, in a slot the request
   leaves, when what it covers — the tools first, then the system prompt up to there — is at least the model's own
-  minimum: 512 tokens on the newest models, up to 4096 on some older ones (Anthropic's prompt-caching table). Anthropic
-  accepts a breakpoint below the minimum and caches nothing there. Each lasts five minutes, Anthropic's default
-  (`{"type":"ephemeral"}`), or an hour (`LlmCacheLifetime.OneHour`, sent as `"ttl":"1h"`); the Llm kit refuses a request
-  whose hour-long breakpoints do not all come before its five-minute ones. Usage reports the hour's writes apart
-  (`cache_creation.ephemeral_1h_input_tokens`), and the meter prices them at `LlmPrice.CacheWriteHour`. All are hints on
+  minimum: 512 tokens on the newest models, up to 4096 on some older ones (Anthropic's prompt-caching table, read by the
+  model's family, so `claude-opus-4-20250514` and a cloud platform's `…claude-haiku-4-5-20251001-v1:0` get their own).
+  Anthropic accepts a breakpoint below the minimum and caches nothing there. Each lasts five minutes, Anthropic's default
+  (`{"type":"ephemeral"}`), or an hour (`LlmCacheLifetime.OneHour`, sent as `"ttl":"1h"`). Anthropic takes an hour's
+  breakpoints only before every five minutes' one: the Llm kit refuses a request whose own breakpoints break that, and a
+  tier's end is placed only where it keeps it. Usage reports the hour's writes apart
+  (`cache_creation.ephemeral_1h_input_tokens`), and the meter prices them at `LlmPrice.CacheWriteHour`; usage that does
+  not break the writes down is priced as an hour's when the request sent any breakpoint lasting an hour, so a call is
+  never settled below what Anthropic may bill. All are hints on
   the request — a provider without prompt caching ignores them correctly — and this one honours them. Anthropic takes at
   most four breakpoints a request; the Llm kit refuses more, and the agents kit keeps its work inside that.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
@@ -109,7 +113,9 @@ the meter's tokens and cost; a typed value asked for through `output_config.form
 `Named`; and a 529 answer surfacing as the provider's failure and landing on the meter as a failed call.
 `tests/caching.test.osy` covers where the cache breakpoints go and how long they last: a short system prompt after a
 long tool list, a segment's own breakpoint, `"ttl":"1h"` on the tools, a segment and a message, lifetimes in the wrong
-order refused before anything is sent, and an hour's write priced and reserved at its rate.
+order refused before anything is sent, a tier's end that would break the order left off, the minimum of a dated and a
+cloud platform's model id, and an hour's write priced and reserved at its rate. `tests/cache-prices.test.osy` covers
+writes reported without how long they last (whole and streamed) and a write with no price of its own.
 
 ```
 osy test kits/anthropic/tests
@@ -160,6 +166,37 @@ using Osysharp.Llm;
 using Osysharp.Http;
 using FerryDesk;
 
+[Test(PricedDesk)]
+void writes_reported_without_how_long_they_last_are_settled_at_the_hours_rate_when_an_hour_was_sent() {
+  // Dollars a million: input 1, output 5, read 0.10, a five-minute write 1.25, an hour's 2.
+  SetModelPrice("Desk", 1m, 5m, 0.1m, 1.25m, null, 0, 0, 2m);
+  UnitOfWork.Commit();
+  Http.Post.Stub((url, body, headers) => WroteWithoutSayingHowLong(3000));
+
+  var hour = await Llm.Complete(Marked(LlmCacheLifetime.OneHour), new LlmCall());
+  Assert.Equal(3000, hour.Response.CacheCreationHourTokens);
+  var hourRow = ModelCall.Single(c => c.Call == hour.Call);
+  Assert.Equal(3000, hourRow.CacheWriteHourTokens);
+  Assert.Equal(6150, hourRow.CostMicros);                     // 100 × 1 + 10 × 5 + 3000 × 2
+
+  var five = await Llm.Complete(Marked(LlmCacheLifetime.FiveMinutes), new LlmCall());
+  var fiveRow = ModelCall.Single(c => c.Call == five.Call);
+  Assert.Equal(0, fiveRow.CacheWriteHourTokens);
+  Assert.Equal(3900, fiveRow.CostMicros);                     // 100 × 1 + 10 × 5 + 3000 × 1.25
+
+  Http.StreamEvents.Stub((url, body, headers) => StreamedWithoutSayingHowLong(3000));
+  var streamed = StreamedTurn(Marked(LlmCacheLifetime.OneHour));
+  Assert.Equal(3000, streamed.CacheCreationHourTokens);
+}
+```
+
+From [`tests/cache-prices.test.osy`](tests/cache-prices.test.osy).
+
+```osy
+using Osysharp.Llm;
+using Osysharp.Http;
+using FerryDesk;
+
 [Test(CachingDesk)]
 void a_short_system_prompt_after_a_long_tool_list_carries_its_breakpoint() {
   Http.Post.Stub((url, body, headers) => {
@@ -177,32 +214,6 @@ void a_short_system_prompt_after_a_long_tool_list_carries_its_breakpoint() {
 ```
 
 From [`tests/caching.test.osy`](tests/caching.test.osy).
-
-```osy
-using Osysharp.Llm;
-using Osysharp.Http;
-using FerryDesk;
-
-[Test(Desk)]
-void a_typed_value_is_asked_for_as_anthropics_own_output_format_and_read_from_the_text_block() {
-  Http.Post.Stub((url, body, headers) => {
-    new Sent { Body = body, Seq = Sent.Count() };
-    return Says("{\"From\":\"Visby\",\"To\":\"Nynäshamn\",\"Passengers\":2,\"WithCar\":true}", 900, 60);
-  });
-  var crossing = ReadCrossing("Two of us and the car, Visby to Nynäshamn on Friday.", "Desk");
-  Assert.Equal("Visby", crossing.From);
-  Assert.Equal("Nynäshamn", crossing.To);
-  Assert.Equal(2, crossing.Passengers);
-  Assert.True(crossing.WithCar);
-
-  var body = Sent.Single().Body;
-  Assert.Contains("\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{", body);
-  Assert.Contains("\"Passengers\"", body);
-  Assert.Contains("Whether they bring a car.", body);
-}
-```
-
-From [`tests/anthropic.test.osy`](tests/anthropic.test.osy).
 
 ## Learn more
 

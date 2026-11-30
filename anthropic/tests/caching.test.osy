@@ -119,6 +119,57 @@ void an_hours_breakpoint_goes_out_with_its_ttl() {
   Assert.Equal(3, body.Split("\"ttl\":\"1h\"").Length - 1);
 }
 
+/// Whether the standing prompt went out with a breakpoint: the body of the last request sent.
+bool StandingMarked(string standing) {
+  var body = Bodies().Last();
+  return body.Contains("{\"type\":\"text\",\"text\":" + JsonSerializer.Serialize(standing) + ",\"cache_control\":");
+}
+
+/// ⭐ The minimum is the model's own however its id is written: `claude-opus-4-20250514` is Opus 4 (1024 tokens) and
+/// `us.anthropic.claude-haiku-4-5-20251001-v1:0` Haiku 4.5 (4096), never the newest models' 512.
+[Test(CachingDesk)]
+void the_minimum_is_the_models_own_on_a_dated_or_a_platforms_id() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return SaysAfterWriting("The 14:10.", 0, 0);
+  });
+  var some = Standing(800);
+  var more = Standing(1500);
+  await Llm.Complete(DeskRequest(some, false), new LlmCall());
+  Assert.True(StandingMarked(some));                                          // Haiku 5.5: 512
+  await Llm.Complete(DeskRequest(some, false), new LlmCall { Model = "Opus4" });
+  Assert.False(StandingMarked(some));                                         // Opus 4: 1024
+  await Llm.Complete(DeskRequest(more, false), new LlmCall { Model = "Opus4" });
+  Assert.True(StandingMarked(more));
+  await Llm.Complete(DeskRequest(more, false), new LlmCall { Model = "Haiku45" });
+  Assert.False(StandingMarked(more));                                         // Haiku 4.5: 4096
+}
+
+/// ⭐ The end of a tier that would put five minutes before an hour the request asks for is left off, and the request
+/// goes out: the order is judged on the breakpoints that are sent, and what is sent keeps it. The same tier lasting an
+/// hour carries its breakpoint.
+[Test(CachingDesk)]
+void a_tiers_end_that_would_come_out_of_order_is_left_off_and_the_request_goes_out() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return SaysAfterWriting("The 14:10.", 0, 0);
+  });
+  var standing = Standing(800);
+  var request = DeskRequest(standing, false);
+  request.Messages[0].CacheBreakpoint = true;
+  request.Messages[0].CacheLifetime = LlmCacheLifetime.OneHour;
+  await Llm.Complete(request, new LlmCall());
+  var body = Bodies().Last();
+  Assert.False(StandingMarked(standing));
+  Assert.Contains("{\"type\":\"text\",\"text\":\"Next ferry from Visby?\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}", body);
+  Assert.Equal(1, body.Split("cache_control").Length - 1);
+
+  request.SystemSegments[0].CacheLifetime = LlmCacheLifetime.OneHour;
+  await Llm.Complete(request, new LlmCall());
+  Assert.Contains("{\"type\":\"text\",\"text\":" + JsonSerializer.Serialize(standing)
+    + ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}", Bodies().Last());
+}
+
 /// ⛔ An hour's breakpoint after a five minutes' one, in the order a request is read, is refused before anything is
 /// sent, saying which two — Anthropic would answer it with an error. So are more than four breakpoints.
 [Test(CachingDesk)]

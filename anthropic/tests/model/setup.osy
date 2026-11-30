@@ -12,5 +12,9 @@ app.Llm = new LlmSetup {
     // The same provider told to put a schema in the prompt rather than have Anthropic check it.
     new LlmModel { Name = "Prompted", Client = new AnthropicClient { ApiKey = Secret.Anthropic, NativeStructuredOutput = false },
                    Model = "claude-haiku-5-5" },
+    // Two older models by the ids they are served under: a dated snapshot, and one through a cloud platform's id.
+    new LlmModel { Name = "Opus4", Client = new AnthropicClient { ApiKey = Secret.Anthropic }, Model = "claude-opus-4-20250514" },
+    new LlmModel { Name = "Haiku45", Client = new AnthropicClient { ApiKey = Secret.Anthropic },
+                   Model = "us.anthropic.claude-haiku-4-5-20251001-v1:0" },
   ],
 };

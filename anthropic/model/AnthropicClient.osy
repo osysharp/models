@@ -422,15 +422,27 @@ public class AnthropicClient : ILlmClient {
     return "max";
   }
 
+  /// One message, as Anthropic takes it. A message marked for the cache (`CacheBreakpoint`) carries the breakpoint on its
+  /// last block Anthropic caches — text, an image, a document, a tool call or a tool's answer (a round of tool results
+  /// is what an agent's loop marks) — never on a block the provider made (thinking cannot be marked).
   Json Message(LlmMessage message) {
     List<Json> content = [];
+    var markAt = -1;
+    if (message.CacheBreakpoint) {
+      var at = 0;
+      foreach (var b in message.Content) {
+        if (b.Kind == LlmBlockKind.Text || b.Kind == LlmBlockKind.Image || b.Kind == LlmBlockKind.Document
+            || b.Kind == LlmBlockKind.ToolUse || b.Kind == LlmBlockKind.ToolResult) { markAt = at; }
+        at = at + 1;
+      }
+    }
     var index = 0;
     foreach (var b in message.Content) {
-      var last = index == message.Content.Count - 1;
+      var last = index == markAt;
       if (b.Kind == LlmBlockKind.Text && b.CitationsJson != null) {
         // A text that cites its sources goes back with them — only in the model's own turn, and only as citations.
         Json cites = Checked(message, b, b.CitationsJson!);
-        if (message.CacheBreakpoint && last) {
+        if (last) {
           content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites, cache_control = new { type = "ephemeral" } }));
         } else {
           content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites }));
@@ -443,25 +455,37 @@ public class AnthropicClient : ILlmClient {
         }
         content.Add(ProvidersOwn(message, b));
       } else if (b.Kind == LlmBlockKind.Text) {
-        if (message.CacheBreakpoint && last) {
+        if (last) {
           content.Add(Document(new { type = "text", text = b.Text ?? "", cache_control = new { type = "ephemeral" } }));
         } else {
           content.Add(Document(new { type = "text", text = b.Text ?? "" }));
         }
       } else if (b.Kind == LlmBlockKind.Image) {
-        content.Add(Document(new { type = "image",
-                          source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" } }));
+        var source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" };
+        if (last) { content.Add(Document(new { type = "image", source = source, cache_control = new { type = "ephemeral" } })); }
+        else { content.Add(Document(new { type = "image", source = source })); }
       } else if (b.Kind == LlmBlockKind.Document) {
-        content.Add(Document(new { type = "document",
-                          source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" } }));
+        var source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" };
+        if (last) { content.Add(Document(new { type = "document", source = source, cache_control = new { type = "ephemeral" } })); }
+        else { content.Add(Document(new { type = "document", source = source })); }
       } else if (b.Kind == LlmBlockKind.ToolUse) {
         Json arguments = b.InputJson ?? "{}";
-        content.Add(Document(new { type = "tool_use", id = b.ToolUseId ?? "", name = b.ToolName ?? "",
-                          input = arguments }));
+        if (last) {
+          content.Add(Document(new { type = "tool_use", id = b.ToolUseId ?? "", name = b.ToolName ?? "", input = arguments,
+                            cache_control = new { type = "ephemeral" } }));
+        } else {
+          content.Add(Document(new { type = "tool_use", id = b.ToolUseId ?? "", name = b.ToolName ?? "", input = arguments }));
+        }
       } else if (b.Kind == LlmBlockKind.ToolResult) {
-        if (b.IsError) {
+        if (b.IsError && last) {
+          content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "",
+                            is_error = true, cache_control = new { type = "ephemeral" } }));
+        } else if (b.IsError) {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "",
                             content = b.ResultJson ?? "", is_error = true }));
+        } else if (last) {
+          content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "",
+                            cache_control = new { type = "ephemeral" } }));
         } else {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "" }));
         }

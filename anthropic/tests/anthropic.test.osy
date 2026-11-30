@@ -432,3 +432,31 @@ void changes_to_the_apps_request_between_rounds_never_reach_the_provider() {
   Assert.DoesNotContain("web_fetch", bodies[1]);
   Assert.DoesNotContain("anywhere.example", bodies[1]);
 }
+
+/// ⭐ A marked round of tool results — what an agent's loop marks each round, so the next round reads it from the cache —
+/// carries its cache breakpoint on the wire, on its last tool result; the same round unmarked carries none.
+[Test(Desk)]
+void a_marked_round_of_tool_results_carries_its_cache_breakpoint_on_the_wire() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return Says("The 14:10 from Visby.", 900, 20);
+  });
+  await Llm.Complete(AfterOneSailing(true), new LlmCall());
+  await Llm.Complete(AfterOneSailing(false), new LlmCall());
+  var bodies = Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList();
+  Assert.Contains("{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"1410\",\"cache_control\":{\"type\":\"ephemeral\"}}", bodies[0]);
+  Assert.Contains("{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"1410\"}", bodies[1]);
+  Assert.DoesNotContain("cache_control", bodies[1]);
+}
+
+/// A question, the model's call for the timetable, and its answer — the round marked for the cache, or not.
+LlmRequest AfterOneSailing(bool marked) {
+  var request = RequestOf("Next ferry from Visby?", "You answer travellers of a ferry line.");
+  request.Tools.Add(new LlmToolDefinition { Name = "next_sailing", Description = "The next sailing.",
+    InputSchemaJson = "{\"type\":\"object\",\"properties\":{}}" });
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = [
+    new LlmContentBlock { Kind = LlmBlockKind.ToolUse, ToolUseId = "toolu_1", ToolName = "next_sailing", InputJson = "{}" } ] });
+  request.Messages.Add(new LlmMessage { Role = "user", CacheBreakpoint = marked, Content = [
+    new LlmContentBlock { Kind = LlmBlockKind.ToolResult, ToolUseId = "toolu_1", ResultJson = "1410" } ] });
+  return request;
+}

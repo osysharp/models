@@ -66,8 +66,10 @@ found, the model's thinking with its signature — come back whole and go back a
 ## What it does, and what it deliberately does not
 
 - **Prompt caching.** A breakpoint is placed at the end of each cacheable stability tier of the system prompt, and on
-  the last tool when the request asks for it. Both are hints on the request — a provider without prompt caching ignores
-  them correctly — and this one honours them.
+  the last tool when the request asks for it, and on the last cacheable block of a message marked
+  `LlmMessage.CacheBreakpoint` (text, image, document, tool call or tool result; never a thinking block or one of the
+  provider's own). All are hints on the request — a provider without prompt caching ignores them correctly — and this
+  one honours them. Anthropic takes at most four breakpoints a request; the agents kit keeps its work inside that.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
   `Llm.Decide<T>` set), it goes out as `output_config.format` of type `json_schema`. The answer comes back as one text
   block whose text is the JSON.

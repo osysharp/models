@@ -34,7 +34,7 @@ It has no user interface, so there is nothing to screenshot: it is where a model
 app Support {
   model "**/*.osy";
   use Osysharp.Llm@3;
-  use Osysharp.Models.Gemini@1 { egress "generativelanguage.googleapis.com"; }
+  use Osysharp.Models.Gemini@2 { egress "generativelanguage.googleapis.com"; }
 }
 ```
 
@@ -86,15 +86,18 @@ separate decision — see [`Osysharp.LlmRouter`](../llm-router) and [`Osysharp.L
   second-guessed the decision would make every routing policy advisory.
 - **It does not police spend.** The budget reservation, the meter row and the cost all come from the token counts
   reported here, so it reports what Gemini reported, never an estimate.
-- **No prompt-cache breakpoints**, because Gemini places none from the request: the structured system segments join in
-  order. Those hints are hints, and a provider that cannot act on them is correct to ignore them.
+- **Prompt caching by order.** Gemini caches a prompt's prefix by itself (implicit caching, from Gemini 2.5), and the
+  Llm kit refuses a request whose pieces are not most stable first, so the system segments join in that order and
+  nothing about the cache is sent. `LlmModel.Caching()` says it from Google's price list: automatic, no write charge, a
+  read at 0.1 of input (0.05 on Gemini 4), and the shortest prefix that caches — 2,048 tokens on Gemini 2.5, 4,096 on
+  3.x and 4. Any other model declares nothing and is priced at the conservative rates.
 - **No explicit context caching** (Gemini's `cachedContent` API). The implicit cache is read and reported; managing a
   cache resource is a separate feature with its own lifetime, and it is not something a provider should do behind an
   app's back.
 
 ## Source
 
-`model/GeminiClient.osy` is the client; `model/GeminiWire.osy` is the request body as a typed class plus Gemini's
+`model/GeminiClient.osy` is the client; `model/GeminiClient.osy` is the request body as a typed class plus Gemini's
 response JSON, with `[ExternalName]` on each field so the class names stay Osy#'s and the wire stays Google's.
 
 ## Tested
@@ -113,6 +116,32 @@ osy test kits/gemini/tests
 ## Examples
 
 Taken from this package's own tests, which compile and run on every release.
+
+```osy
+using Osysharp.Llm;
+using Osysharp.Models.Gemini;
+using PlantNursery;
+
+[Test]
+void caching_by_family() {
+  var flash = CachingOf("gemini-2.5-flash");
+  Assert.Equal(LlmCacheKind.Automatic, flash.Kind);
+  Assert.Equal(0, flash.Lifetimes.Count);
+  Assert.Equal(2048, flash.MinimumTokens);
+  Assert.Equal(0.1m, flash.ReadFactor);
+  Assert.Equal(2048, CachingOf("models/gemini-2.5-pro").MinimumTokens);
+  Assert.Equal(4096, CachingOf("gemini-3-pro").MinimumTokens);
+  Assert.Equal(0.1m, CachingOf("gemini-3.1-flash").ReadFactor);
+  var four = CachingOf("gemini-4-carbon");
+  Assert.Equal(4096, four.MinimumTokens);
+  Assert.Equal(0.05m, four.ReadFactor);
+  // A model Google's price list does not name a cache price for: nothing declared, priced conservatively.
+  Assert.Equal(LlmCacheKind.None, CachingOf("gemini-2.0-flash").Kind);
+  Assert.Equal(1m, CachingOf("gemini-2.0-flash").ReadFactor);
+}
+```
+
+From [`tests/caching.test.osy`](tests/caching.test.osy).
 
 ```osy
 using Osysharp.Llm;
@@ -152,63 +181,21 @@ From [`tests/gemini.test.osy`](tests/gemini.test.osy).
 
 ```osy
 using Osysharp.Llm;
-using Osysharp.Http;
+using Osysharp.Models.Gemini;
 using PlantNursery;
 
-[Test(Keys)]
-void a_typed_value_is_asked_for_as_geminis_response_schema_and_read_from_the_text() {
-  Http.Post.Stub((url, body, headers) => {
-    new Sent { Body = body };
-    return Says("{\"Plant\":\"Ficus carica\",\"WaterEveryDays\":7,\"FullSun\":true}", 600, 0, 30);
-  });
-  var care = ReadLabel("Ficus carica — full sun, water weekly.");
-  Assert.Equal("Ficus carica", care.Plant);
-  Assert.Equal(7, care.WaterEveryDays);
-  Assert.True(care.FullSun);
-
-  var body = Sent.Single().Body;
-  Assert.Contains("\"responseMimeType\":\"application/json\"", body);
-  Assert.Contains("\"responseJsonSchema\":{", body);
-  Assert.Contains("Days between waterings.", body);
+[Test]
+void a_gemini_model_reads_pictures_and_pdfs_and_any_other_model_none() {
+  List<LlmBlockKind> both = [LlmBlockKind.Image, LlmBlockKind.Document];
+  Assert.Equal(both, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-2.5-flash" }.Files());
+  Assert.Equal(both, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "models/gemini-1.5-pro" }.Files());
+  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-pro" }.Files());
+  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemma-3-27b-it" }.Files());
+  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-embedding-001" }.Files());
 }
 ```
 
-From [`tests/gemini.test.osy`](tests/gemini.test.osy).
-
-```osy
-using Osysharp.Llm;
-using Osysharp.Http;
-using PlantNursery;
-
-[Test(Keys)]
-void a_tool_call_comes_back_as_one_and_a_forced_choice_is_sent_in_geminis_words() {
-  Http.Post.Stub((url, body, headers) => {
-    new Sent { Body = body, Seq = Sent.Count() };
-    return new HttpResponse { StatusCode = 200, Body =
-      "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"in_stock\",\"args\":{\"plant\":\"fig\"}}}]},"
-      + "\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":150,\"candidatesTokenCount\":12,\"cachedContentTokenCount\":0}}" };
-  });
-
-  var auto = AskWithStock("Any figs left?", LlmToolChoice.Auto);
-  // Gemini says STOP for a tool call too; the call itself is what says the model wants a tool run.
-  Assert.Equal(LlmStopReason.ToolUse, auto.Response.StopReason);
-  var call = auto.Response.Content.Single();
-  Assert.Equal(LlmBlockKind.ToolUse, call.Kind);
-  Assert.Equal("in_stock", call.ToolName);
-  Assert.Contains("\"plant\":\"fig\"", call.InputJson!);
-
-  AskWithStock("Any figs left?", LlmToolChoice.Any);
-  AskWithStock("Any figs left?", LlmToolChoice.None);
-  AskWithStock("Any figs left?", LlmToolChoice.Named);
-  var bodies = Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList();
-  Assert.DoesNotContain("toolConfig", bodies[0]);
-  Assert.Contains("\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}}", bodies[1]);
-  Assert.Contains("\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\"}}", bodies[2]);
-  Assert.Contains("\"allowedFunctionNames\":[\"in_stock\"]", bodies[3]);
-}
-```
-
-From [`tests/gemini.test.osy`](tests/gemini.test.osy).
+From [`tests/caching.test.osy`](tests/caching.test.osy).
 
 ## Learn more
 

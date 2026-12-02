@@ -8,14 +8,15 @@
 // setting on the registration, so the app names its own secret (`Client = new GeminiClient { ApiKey = Secret.Mine }`)
 // and this package never learns which.
 package Osysharp.Models.Gemini {
-  version     "1.2.0";
-  minPlatform "0.22.0";
+  version     "2.0.0";
+  minPlatform "0.27.0";
   summary     "the Google Gemini API as a model provider for Osysharp.Llm — complete and stream, tools included.";
 
   model "model/*.osy";
   tests "tests";
+  layout "Osysharp.Models.Gemini" members;
   use Osysharp.Http;
-  use Osysharp.Llm@3;
+  use Osysharp.Llm@4.3;
 
   egress "generativelanguage.googleapis.com";
 }

@@ -1,0 +1,10 @@
+# restructure.map — written by `osy restructure --apply`: old key -> new key, one line per moved declaration.
+# Read by the deploy and by repository checks that key by name. Keep it until the deployed move has passed them.
+Osysharp.Models.Gemini.GeminiAnswer -> Osysharp.Models.Gemini.GeminiClient.Answer
+Osysharp.Models.Gemini.GeminiCandidate -> Osysharp.Models.Gemini.GeminiClient.Candidate
+Osysharp.Models.Gemini.GeminiContent -> Osysharp.Models.Gemini.GeminiClient.Content
+Osysharp.Models.Gemini.GeminiFunctionCall -> Osysharp.Models.Gemini.GeminiClient.FunctionCall
+Osysharp.Models.Gemini.GeminiGenerationConfig -> Osysharp.Models.Gemini.GeminiClient.GenerationConfig
+Osysharp.Models.Gemini.GeminiPart -> Osysharp.Models.Gemini.GeminiClient.Part
+Osysharp.Models.Gemini.GeminiRequest -> Osysharp.Models.Gemini.GeminiClient.Request
+Osysharp.Models.Gemini.GeminiUsage -> Osysharp.Models.Gemini.GeminiClient.Usage

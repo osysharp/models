@@ -1,0 +1,56 @@
+// Osysharp.Models.Gemini — how Gemini caches a model (`LlmModel.Caching()`): implicit caching, which the kit declares
+// and never drives. Nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Models.Gemini;
+using PlantNursery;
+
+LlmCaching CachingOf(string model) {
+  var declared = new LlmModel { Name = "Any", Client = new GeminiClient(), Model = model };
+  return declared.Caching();
+}
+
+/// ⭐ Automatic on Gemini 2.5, 3.x and 4, with no lifetime to declare and no charge to write; the shortest prefix 2,048 on
+/// Gemini 2.5 and 4,096 on 3.x and 4; reads at 0.1 of input, 0.05 on Gemini 4.
+[Test]
+void caching_by_family() {
+  var flash = CachingOf("gemini-2.5-flash");
+  Assert.Equal(LlmCacheKind.Automatic, flash.Kind);
+  Assert.Equal(0, flash.Lifetimes.Count);
+  Assert.Equal(2048, flash.MinimumTokens);
+  Assert.Equal(0.1m, flash.ReadFactor);
+  Assert.Equal(2048, CachingOf("models/gemini-2.5-pro").MinimumTokens);
+  Assert.Equal(4096, CachingOf("gemini-3-pro").MinimumTokens);
+  Assert.Equal(0.1m, CachingOf("gemini-3.1-flash").ReadFactor);
+  var four = CachingOf("gemini-4-carbon");
+  Assert.Equal(4096, four.MinimumTokens);
+  Assert.Equal(0.05m, four.ReadFactor);
+  // A model Google's price list does not name a cache price for: nothing declared, priced conservatively.
+  Assert.Equal(LlmCacheKind.None, CachingOf("gemini-2.0-flash").Kind);
+  Assert.Equal(1m, CachingOf("gemini-2.0-flash").ReadFactor);
+}
+
+/// ⭐ The files a model reads (`LlmModel.Files()`): a picture and a PDF on Gemini from 1.5 on; none on Gemini 1.0 or a
+/// model that is not Gemini — a file is never sent to a model this list does not speak for.
+[Test]
+void a_gemini_model_reads_pictures_and_pdfs_and_any_other_model_none() {
+  List<LlmBlockKind> both = [LlmBlockKind.Image, LlmBlockKind.Document];
+  Assert.Equal(both, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-2.5-flash" }.Files());
+  Assert.Equal(both, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "models/gemini-1.5-pro" }.Files());
+  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-pro" }.Files());
+  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemma-3-27b-it" }.Files());
+  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-embedding-001" }.Files());
+}
+
+/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `InputWindowOf` falls back to): Google's
+/// own figure for each model its pages list — 1,048,576 tokens, on 2.5, 3.x and 4 — and none for a model they do not.
+[Test]
+void a_gemini_model_says_the_window_googles_page_gives_it_and_any_other_model_none() {
+  Assert.Equal(1048576, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-2.5-flash" }.DeclaredInputWindow());
+  Assert.Equal(1048576, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "models/gemini-3.8-flash" }.DeclaredInputWindow());
+  Assert.Equal(1048576, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-4-carbon" }.DeclaredInputWindow());
+  Assert.Equal(0, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-1.5-pro" }.DeclaredInputWindow());
+  Assert.Equal(0, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemma-3-27b-it" }.DeclaredInputWindow());
+  // The app's own declaration wins over the provider's.
+  Assert.Equal(500000, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-2.5-flash",
+                                      Price = new LlmPrice { InputWindow = 500000 } }.DeclaredInputWindow());
+}

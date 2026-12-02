@@ -41,7 +41,7 @@ public class GeminiClient : ILlmClient {
     var r = Http.Post(Endpoint(request.Model, "generateContent"), Body(request), "application/json", Headers(false));
     if (!r.IsSuccess) { throw new ExternalServiceException(Failure(r.StatusCode, r.Body)); }
 
-    var answer = JsonSerializer.Deserialize<GeminiAnswer>(r.Body);
+    var answer = JsonSerializer.Deserialize<Answer>(r.Body);
     var candidate = answer.Candidates == null ? null : answer.Candidates.FirstOrDefault();
 
     List<LlmContentBlock> content = [];
@@ -89,7 +89,7 @@ public class GeminiClient : ILlmClient {
     foreach (var frame in Http.StreamEvents(Endpoint(request.Model, "streamGenerateContent") + "?alt=sse",
                                            Body(request), "application/json", Headers(true))) {
       if (frame.StartsWith("{")) {
-        var chunk = JsonSerializer.Deserialize<GeminiAnswer>(frame);
+        var chunk = JsonSerializer.Deserialize<Answer>(frame);
 
         if (chunk.UsageMetadata != null) {
           cached = Cached(chunk.UsageMetadata);
@@ -160,9 +160,9 @@ public class GeminiClient : ILlmClient {
   /// ⚑ The CONTENTS stay anonymous objects, because a part is heterogeneous rather than optional: text, inline bytes,
   /// a function call and a function response are four shapes sharing one position.
   Json Body(LlmRequest request) {
-    var body = new GeminiRequest {
+    var body = new Request {
       Contents = Contents(request),
-      GenerationConfig = new GeminiGenerationConfig {
+      GenerationConfig = new GeminiClient.GenerationConfig {
         Temperature = request.Temperature,
         TopP = request.TopP,
         MaxOutputTokens = request.MaxTokens ?? MaxTokens,
@@ -266,8 +266,9 @@ public class GeminiClient : ILlmClient {
     return new { result = text };
   }
 
-  /// The system prompt as ONE string. Gemini takes no cache breakpoints, so the structured segments join in order —
-  /// the stability hints are hints, and a provider that cannot act on them is correct to ignore them.
+  /// The system prompt as ONE string, the segments joined in order. Gemini caches the prompt's prefix by itself (implicit
+  /// caching), and the segments already come most stable first (the Llm kit refuses a request that does not) — "put large
+  /// and common contents at the beginning" is the whole lever, so nothing about the cache is sent.
   string SystemText(LlmRequest request) {
     if (request.SystemSegments.Count == 0) { return request.SystemPrompt ?? ""; }
     var joined = "";
@@ -277,13 +278,67 @@ public class GeminiClient : ILlmClient {
     return joined;
   }
 
-  int Prompt(GeminiUsage? usage) { return usage == null ? 0 : usage.PromptTokenCount; }
+  int Prompt(Usage? usage) { return usage == null ? 0 : usage.PromptTokenCount; }
+
+  /// ⭐ THE FILES A MODEL READS (`ILlmClient.FilesOf`): a Gemini model from 1.5 on reads a picture and a PDF, sent inline
+  /// (`inlineData`); Gemini 1.0 (`gemini-pro`, `gemini-1.0-…`) and any model that is not Gemini (Gemma, an embedding model)
+  /// read none. A request carrying a kind the list leaves out is never sent to the model.
+  public List<LlmBlockKind> FilesOf(string model) {
+    var name = model.Trim().ToLower();
+    if (name.StartsWith("models/")) { name = name.Substring(7); }
+    if (!name.StartsWith("gemini-") || name.StartsWith("gemini-1.0") || name == "gemini-pro" || name.StartsWith("gemini-pro-")
+        || name.Contains("embedding")) { return []; }
+    return [LlmBlockKind.Image, LlmBlockKind.Document];
+  }
+
+  /// ⭐ A MODEL'S INPUT WINDOW (`ILlmClient.InputWindowOf`), in tokens — from each model's own page in Google's docs
+  /// (aistudio.google.com/docs/models/<model>, where ai.google.dev/gemini-api/docs/models now leads; read 2026-12-01):
+  ///   - 1,048,576, its "Input token limit": gemini-2.5-pro, gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.0-flash,
+  ///     gemini-3-pro-preview, gemini-3.1-pro-preview, gemini-3-flash-preview, gemini-3.5-flash-lite, gemini-3.6-flash,
+  ///     gemini-3.8-flash;
+  ///   - 1,048,576, its "Context window (unified input and output token limit)" — no prompt is larger: gemini-4-carbon,
+  ///     gemini-4-argon, gemini-4-neon, gemini-4-hydrogen.
+  /// 0 — nothing said — for any other model: Gemini 1.5 and 1.0 (no page of theirs could be read), Gemma, an embedding
+  /// model, a dated or newer one.
+  public int InputWindowOf(string model) {
+    var name = model.Trim().ToLower();
+    if (name.StartsWith("models/")) { name = name.Substring(7); }
+    List<string> listed = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash",
+                           "gemini-3-pro-preview", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-3.5-flash-lite",
+                           "gemini-3.6-flash", "gemini-3.8-flash",
+                           "gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen"];
+    return listed.Contains(name) ? 1048576 : 0;
+  }
+
+  /// ⭐ HOW GEMINI CACHES A MODEL (`LlmModel.Caching()`): implicit caching, on by default from Gemini 2.5, with no charge to
+  /// write — so automatic, with no lifetime of its own to declare. A read at the factor of Google's own price list
+  /// (aistudio.google.com/docs/pricing, paid tier, read 2026-11-30): 0.1 of `Input` on Gemini 2.5 (Pro $0.125 of $1.25,
+  /// Flash $0.03 of $0.30, Flash-Lite $0.01 of $0.10) and 3.x (3.1 Pro $0.20 of $2.00, 3 Flash $0.05 of $0.50, 3.5
+  /// Flash-Lite $0.03 of $0.30, 3.8 Flash $0.075 of $0.75); 0.05 on Gemini 4 (Carbon and Argon $0.10 of $2.00, Neon $0.15
+  /// of $3.00, Hydrogen $0.075 of $1.50). The shortest prefix, from the caching guide: 2,048 tokens on 2.5, 4,096 on 3.x
+  /// and 4. Any other model: `None`, priced and reserved at the conservative rates. Explicit cached contents are not
+  /// used: they are billed by the hour, which no call's reservation can hold.
+
+  public LlmCaching CachingOf(string model) {
+    var name = model.Trim().ToLower();
+    if (name.StartsWith("models/")) { name = name.Substring(7); }
+    if (name.StartsWith("gemini-2.5-")) {
+      return new LlmCaching { Kind = LlmCacheKind.Automatic, MinimumTokens = 2048, ReadFactor = 0.1m };
+    }
+    if (name.StartsWith("gemini-3-") || name.StartsWith("gemini-3.")) {
+      return new LlmCaching { Kind = LlmCacheKind.Automatic, MinimumTokens = 4096, ReadFactor = 0.1m };
+    }
+    if (name.StartsWith("gemini-4-") || name.StartsWith("gemini-4.")) {
+      return new LlmCaching { Kind = LlmCacheKind.Automatic, MinimumTokens = 4096, ReadFactor = 0.05m };
+    }
+    return new LlmCaching();
+  }
 
   /// The cached part of the prompt, which Gemini counts INSIDE `promptTokenCount`.
   /// ⛔ WHICH IS WHY THE CALLER SUBTRACTS IT, AND THE C# ADAPTER DID NOT. Reporting the whole prompt as the input count
   /// AND the cached count beside it charges the cached prefix twice — once at the input rate and again at the
   /// cache-read rate. The two together must add up to what Gemini billed as the prompt.
-  int Cached(GeminiUsage? usage) {
+  int Cached(Usage? usage) {
     if (usage == null) { return 0; }
     // Defensive, not decorative: a cached count above the prompt count would report a NEGATIVE input count, and the
     // meter would take it.
@@ -298,7 +353,7 @@ public class GeminiClient : ILlmClient {
     return LlmStopReason.EndTurn;
   }
 
-  List<GeminiPart> Parts(GeminiCandidate? candidate) {
+  List<Part> Parts(Candidate? candidate) {
     if (candidate == null) { return []; }
     var content = candidate.Content;
     if (content == null || content.Parts == null) { return []; }
@@ -307,5 +362,75 @@ public class GeminiClient : ILlmClient {
 
   string Failure(int status, string body) {
     return "Gemini answered " + Convert.ToString(status) + ": " + body;
+  }
+
+  // The Google Gemini API on the wire. Its request names are snake_case and its response names are camelCase — Google's
+  // own inconsistency, not a choice here — so each field says its own external name and the class names stay Osy#'s.
+
+  // ⭐ THE REQUEST IS TYPED, for the same reason it is in `Osysharp.Models.OpenAi`: `system_instruction`, `tools` and each
+  // generation setting must be ABSENT rather than null when they do not apply, and they are independent axes — which as
+  // anonymous objects is one body written many times over. `DefaultIgnoreCondition = WhenWritingNull` says it once.
+  //
+  // The CONTENTS are still anonymous objects (`List<Json>` below): a part is heterogeneous rather than optional, and a
+  // class per shape would add names without adding meaning.
+
+  /// What goes UP. ⚠ No `model` key — Gemini takes the model in the URL path.
+  public class Request {
+    /// The system prompt, as its own object rather than a message. Absent when the app declared none.
+    [ExternalName("system_instruction")] public Json? SystemInstruction;
+    [ExternalName("contents")] public List<Json> Contents = [];
+    /// Absent when the app declared no tools — and ONE object holding every declaration when it did.
+    [ExternalName("tools")] public List<Json>? Tools;
+    [ExternalName("generationConfig")] public GeminiClient.GenerationConfig? GenerationConfig;
+    /// Absent when the model decides for itself, which is Gemini's default.
+    [ExternalName("toolConfig")] public Json? ToolConfig;
+  }
+
+  /// The sampling settings. Each is left out when the request did not ask for it.
+  public class GenerationConfig {
+    [ExternalName("temperature")] public decimal? Temperature;
+    [ExternalName("topP")] public decimal? TopP;
+    [ExternalName("maxOutputTokens")] public int? MaxOutputTokens;
+    /// Both set, or neither: a request for a document of a schema.
+    [ExternalName("responseMimeType")] public string? ResponseMimeType;
+    [ExternalName("responseJsonSchema")] public Json? ResponseJsonSchema;
+  }
+
+  /// What comes back — from a whole call and from one streamed chunk alike, which is Gemini's own shape: a chunk is a
+  /// response with fewer parts filled in.
+  public class Answer {
+    [ExternalName("candidates")] public List<Candidate>? Candidates;
+    [ExternalName("usageMetadata")] public Usage? UsageMetadata;
+  }
+
+  public class Candidate {
+    [ExternalName("content")] public GeminiClient.Content? Content;
+    [ExternalName("finishReason")] public string? FinishReason;
+  }
+
+  public class Content {
+    [ExternalName("role")] public string? Role;
+    [ExternalName("parts")] public List<Part>? Parts;
+  }
+
+  /// One part of a turn. Every field belongs to some of them, which is why they are all nullable.
+  public class Part {
+    [ExternalName("text")] public string? Text;
+    [ExternalName("functionCall")] public GeminiClient.FunctionCall? FunctionCall;
+  }
+
+  /// ⚠ `args` IS A DOCUMENT, not text — Anthropic's shape rather than OpenAI's. A `Json` value IS its own text, so it is
+  /// handed to the seam's `InputJson` as it arrived.
+  public class FunctionCall {
+    [ExternalName("name")] public string? Name;
+    [ExternalName("args")] public Json? Args;
+  }
+
+  /// The token counts. ⚠ The meter prices from these, and `promptTokenCount` INCLUDES the cached prefix — see
+  /// `GeminiClient.Cached`, which is why the client subtracts it rather than reporting both.
+  public class Usage {
+    [ExternalName("promptTokenCount")] public int PromptTokenCount;
+    [ExternalName("candidatesTokenCount")] public int CandidatesTokenCount;
+    [ExternalName("cachedContentTokenCount")] public int CachedContentTokenCount;
   }
 }

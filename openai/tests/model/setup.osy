@@ -9,6 +9,17 @@ app.Llm = new LlmSetup {
   Models = [
     new LlmModel { Name = "Reader", Client = new OpenAiClient { ApiKey = Secret.OpenAi }, Model = "gpt-4o-mini",
                    Price = new LlmPrice { Input = 0.15m, Output = 0.6m, CacheRead = 0.075m } },
+    // A model that bills what it writes to the cache: input 1, output 8 dollars a million, nothing said of the cache.
+    new LlmModel { Name = "Writer", Client = new OpenAiClient { ApiKey = Secret.OpenAi }, Model = "gpt-5.6-terra",
+                   Price = new LlmPrice { Input = 1m, Output = 8m } },
+    // The same model behind a gateway of the box's own: this kit cannot say how that endpoint caches.
+    new LlmModel { Name = "Proxied", Client = new OpenAiClient { ApiKey = Secret.Annex, BaseUrl = "https://models.annex.example" },
+                   Model = "gpt-5.6-terra", Price = new LlmPrice { Input = 1m, Output = 8m } },
+    // Two reasoning models: o3, whose cached input OpenAI's price list names, and o3-mini, which it does not.
+    new LlmModel { Name = "Reasoner", Client = new OpenAiClient { ApiKey = Secret.OpenAi }, Model = "o3",
+                   Price = new LlmPrice { Input = 2m, Output = 8m } },
+    new LlmModel { Name = "SmallReasoner", Client = new OpenAiClient { ApiKey = Secret.OpenAi }, Model = "o3-mini",
+                   Price = new LlmPrice { Input = 1.1m, Output = 4.4m } },
     // An endpoint of the box's own that speaks OpenAI's wire, with the older name for the token limit.
     new LlmModel { Name = "Local", Client = new OpenAiClient { ApiKey = Secret.Annex, BaseUrl = "https://models.annex.example",
                                                                LegacyMaxTokens = true }, Model = "llama-3.3-70b" },

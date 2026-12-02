@@ -23,7 +23,7 @@ It has no user interface, so there is nothing to screenshot: it is where a model
 app Support {
   model "**/*.osy";
   use Osysharp.Llm@3;
-  use Osysharp.Models.OpenAi@1 { egress "api.openai.com"; }
+  use Osysharp.Models.OpenAi@2 { egress "api.openai.com"; }
 }
 ```
 
@@ -57,7 +57,7 @@ class with two settings:
 app Support {
   model "**/*.osy";
   use Osysharp.Llm@3;
-  use Osysharp.Models.OpenAi@1 {
+  use Osysharp.Models.OpenAi@2 {
     egress "api.openai.com";
     egress "vllm.internal";     // YOUR host. This package cannot declare a host its consumer chooses.
   }
@@ -104,12 +104,24 @@ names a host, and a package granted nothing reaches nothing.
   second-guessed the decision would make every routing policy advisory.
 - **It does not police spend.** The budget reservation, the meter row and the cost all come from the token counts
   reported here, so it reports what OpenAI reported, never an estimate.
-- **No prompt-cache breakpoints**, because OpenAI has none: the structured system segments join in order. Those hints
-  are hints, and a provider that cannot act on them is correct to ignore them.
+- **Prompt caching by order and key.** OpenAI caches a prompt's prefix by itself. The Llm kit refuses a request whose
+  pieces are not most stable first, so the system segments join in that order; and to OpenAI's own endpoint the kit
+  sends `prompt_cache_key` — 32 hex characters of the SHA-256 of the model and the request's `Shared` and `Session`
+  prefix — so the requests of one session reach the same cache. On gpt-5.6 and later OpenAI bills a write at 1.25 times
+  input (`prompt_tokens_details.cache_write_tokens`): the kit reports it as `CacheCreationTokens` and settles it at the
+  write price BESIDE the prompt — input stays `prompt_tokens − cached_tokens`. OpenAI's Chat Completions reference does
+  not say whether `prompt_tokens` holds the writes (its Responses API's `input_tokens` does), so the kit takes the
+  reading that can only over-count: by `cache_write_tokens` × input at most, never under. The call is reserved at input
+  plus the write price (`LlmCaching.WritesBesidePrompt`), so even a prompt written whole settles within its hold.
+  `LlmModel.Caching()` says it per model, as OpenAI's price list names it:
+  automatic, 30 minutes at 1.25 on gpt-5.6 and gpt-6 (a read at 0.1, 0.05 on gpt-6.1 and gpt-6.2), no write charge on
+  gpt-5 to gpt-5.5 (a read at 0.1), 0.25 on gpt-4.1 and o3, 0.5 on gpt-4o. A model the list names no cached price for
+  (o1, o3-mini, o4-mini, the -pro models, a newer one) and any other endpoint declare nothing, and are priced and held
+  at the conservative rates.
 
 ## Source
 
-`model/OpenAiClient.osy` is the client; `model/OpenAiWire.osy` is the request body as a typed class plus OpenAI's
+`model/OpenAiClient.osy` is the client; `model/OpenAiClient.osy` is the request body as a typed class plus OpenAI's
 response JSON, with `[ExternalName]` on each field so the class names stay Osy#'s and the wire stays OpenAI's.
 
 ## Tested
@@ -129,6 +141,38 @@ osy test kits/openai/tests
 ## Examples
 
 Taken from this package's own tests, which compile and run on every release.
+
+```osy
+using Osysharp.Llm;
+using Osysharp.Http;
+using Osysharp.Models.OpenAi;
+using RecipeBox;
+
+[Test(CacheKeys)]
+void openai_gets_a_prompt_cache_key_and_the_stable_prefix_first() {
+  Recording();
+  await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(Cooking("You help somebody cook.", "And the onions?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(Cooking("You help somebody bake.", "How long?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(RequestOf("How long do lentils take?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Local" });
+  var bodies = Bodies();
+
+  var key = KeyIn(bodies[0]);
+  Assert.Equal(32, key.Length);
+  Assert.Equal(key, KeyIn(bodies[1]));
+  Assert.True(KeyIn(bodies[2]) != key);
+  Assert.Equal("", KeyIn(bodies[3]));
+  Assert.Equal("", KeyIn(bodies[4]));
+  // Stable first: the instructions, then the recipe, then the conversation, then the question.
+  var body = bodies[0];
+  Assert.True(body.IndexOf("You help somebody cook.") < body.IndexOf("The recipe: dal."));
+  Assert.True(body.IndexOf("The recipe: dal.") < body.IndexOf("Red lentils?"));
+  Assert.True(body.IndexOf("Yes, red.") < body.IndexOf("How long?"));
+}
+```
+
+From [`tests/caching.test.osy`](tests/caching.test.osy).
 
 ```osy
 using Osysharp.Llm;
@@ -169,52 +213,38 @@ From [`tests/openai.test.osy`](tests/openai.test.osy).
 ```osy
 using Osysharp.Llm;
 using Osysharp.Http;
+using Osysharp.Models.OpenAi;
 using RecipeBox;
 
-[Test(Keys)]
-void an_endpoint_that_speaks_the_same_wire_is_reached_at_its_own_address_with_its_own_key() {
-  Http.Post.Stub((url, body, headers) => {
-    new Sent { Url = url, Body = body, Authorization = headers["authorization"] };
-    return Says("Soak them first.", 100, 0, 10);
-  });
-  Assert.Equal("Soak them first.", AnswerLocally("And chickpeas?"));
-  var sent = Sent.Single();
-  Assert.Equal("https://models.annex.example/v1/chat/completions", sent.Url);
-  Assert.Equal("Bearer annex-key", sent.Authorization);
-  Assert.Contains("\"model\":\"llama-3.3-70b\"", sent.Body);
-  // The older name for the limit, which such endpoints still take.
-  Assert.Contains("\"max_tokens\":", sent.Body);
-  Assert.DoesNotContain("max_completion_tokens", sent.Body);
+[Test(CacheKeys)]
+void caching_by_model_from_the_price_list() {
+  var openai = "https://api.openai.com";
+  var sol = CachingOf("gpt-5.6-sol", openai);
+  Assert.Equal(LlmCacheKind.Automatic, sol.Kind);
+  Assert.Equal(1, sol.Lifetimes.Count);
+  Assert.Equal(30, sol.Lifetimes[0].Minutes);
+  Assert.Equal(1.25m, sol.Lifetimes[0].WriteFactor);
+  Assert.Equal(1024, sol.MinimumTokens);
+  Assert.Equal(0.1m, sol.ReadFactor);
+  Assert.Equal(0.05m, CachingOf("gpt-6.1-terra", openai).ReadFactor);
+  Assert.Equal(0.05m, CachingOf("gpt-6.2-astra", openai).ReadFactor);
+  Assert.Equal(0.1m, CachingOf("gpt-6-astra", openai).ReadFactor);
+  Assert.Equal(1.25m, CachingOf("gpt-6-luna", openai).Lifetimes[0].WriteFactor);
+  var five = CachingOf("gpt-5-mini", openai);
+  Assert.Equal(1m, five.Lifetimes[0].WriteFactor);
+  Assert.Equal(0.1m, five.ReadFactor);
+  Assert.Equal(1m, CachingOf("gpt-5.5", openai).Lifetimes[0].WriteFactor);
+  Assert.Equal(0.25m, CachingOf("gpt-4.1-mini", openai).ReadFactor);
+  Assert.Equal(0.5m, CachingOf("gpt-4o-2024-08-06", openai).ReadFactor);
+  Assert.Equal(0.25m, CachingOf("o3", openai).ReadFactor);
+  foreach (var unnamed in ["o3-mini", "o1", "o1-mini", "o4-mini", "o3-pro", "gpt-5.5-pro", "gpt-6", "gpt-7-sol"]) {
+    Assert.Equal(LlmCacheKind.None, CachingOf(unnamed, openai).Kind);
+  }
+  Assert.Equal(LlmCacheKind.None, CachingOf("gpt-5.6-terra", "https://models.annex.example").Kind);
 }
 ```
 
-From [`tests/openai.test.osy`](tests/openai.test.osy).
-
-```osy
-using Osysharp.Llm;
-using Osysharp.Http;
-using RecipeBox;
-
-[Test(Keys)]
-void a_typed_value_is_asked_for_as_openais_response_format_and_read_from_the_content() {
-  Http.Post.Stub((url, body, headers) => {
-    new Sent { Body = body };
-    return Says("{\"Title\":\"Dal\",\"Serves\":4,\"Minutes\":35,\"Vegetarian\":true}", 800, 0, 40);
-  });
-  var recipe = ReadRecipe("Dal for four: red lentils, onion, tomato… on the table in 35 minutes.");
-  Assert.Equal("Dal", recipe.Title);
-  Assert.Equal(4, recipe.Serves);
-  Assert.Equal(35, recipe.Minutes);
-  Assert.True(recipe.Vegetarian);
-
-  var body = Sent.Single().Body;
-  Assert.Contains("\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"schema\":{", body);
-  Assert.Contains("\"strict\":false", body);
-  Assert.Contains("Minutes from start to table.", body);
-}
-```
-
-From [`tests/openai.test.osy`](tests/openai.test.osy).
+From [`tests/caching.test.osy`](tests/caching.test.osy).
 
 ## Learn more
 

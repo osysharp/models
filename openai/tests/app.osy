@@ -5,8 +5,8 @@ app RecipeBox {
   model "model/**/*.osy";
   tests "**/*.test.osy";
   use Osysharp.Http;
-  use Osysharp.Llm@3;
-  use Osysharp.Models.OpenAi@1 {
+  use Osysharp.Llm@4;
+  use Osysharp.Models.OpenAi@2 {
     egress "api.openai.com";
     egress "models.annex.example";     // the box's own endpoint, which speaks the same wire
   }

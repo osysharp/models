@@ -1,0 +1,12 @@
+# restructure.map — written by `osy restructure --apply`: old key -> new key, one line per moved declaration.
+# Read by the deploy and by repository checks that key by name. Keep it until the deployed move has passed them.
+Osysharp.Models.OpenAi.OpenAiChatRequest -> Osysharp.Models.OpenAi.OpenAiClient.ChatRequest
+Osysharp.Models.OpenAi.OpenAiChatResponse -> Osysharp.Models.OpenAi.OpenAiClient.ChatResponse
+Osysharp.Models.OpenAi.OpenAiChoice -> Osysharp.Models.OpenAi.OpenAiClient.Choice
+Osysharp.Models.OpenAi.OpenAiPromptTokensDetails -> Osysharp.Models.OpenAi.OpenAiClient.PromptTokensDetails
+Osysharp.Models.OpenAi.OpenAiResponseMessage -> Osysharp.Models.OpenAi.OpenAiClient.ResponseMessage
+Osysharp.Models.OpenAi.OpenAiStreamChunk -> Osysharp.Models.OpenAi.OpenAiClient.StreamChunk
+Osysharp.Models.OpenAi.OpenAiStreamOptions -> Osysharp.Models.OpenAi.OpenAiClient.StreamOptions
+Osysharp.Models.OpenAi.OpenAiToolCall -> Osysharp.Models.OpenAi.OpenAiClient.ToolCall
+Osysharp.Models.OpenAi.OpenAiToolCallFunction -> Osysharp.Models.OpenAi.OpenAiClient.ToolCallFunction
+Osysharp.Models.OpenAi.OpenAiUsage -> Osysharp.Models.OpenAi.OpenAiClient.Usage

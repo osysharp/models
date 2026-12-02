@@ -1,0 +1,222 @@
+// Osysharp.Models.OpenAi — OpenAI's prompt cache: the routing key a request carries, what a model's cache costs, and
+// the writes OpenAI bills on gpt-5.6 and later, settled at their own rate. `Http.Post.Stub` and `Http.StreamEvents.Stub`
+// stand in for the API: nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Http;
+using Osysharp.Models.OpenAi;
+using RecipeBox;
+
+[TestFixture]
+void CacheKeys() {
+  Secret.OpenAi.Stub("sk-test");
+  Secret.Annex.Stub("annex-key");
+}
+
+/// OpenAI's answer, with the prompt's tokens as it reports them: `cached` read from the cache (inside `prompt`) and
+/// `written` to it (whether inside `prompt` is unknown: the kit settles it beside).
+HttpResponse SaysAfterCaching(int prompt, int cached, int written, int completion) {
+  return new HttpResponse { StatusCode = 200, Body =
+    "{\"choices\":[{\"message\":{\"content\":\"Twenty minutes.\"},\"finish_reason\":\"stop\"}],"
+    + "\"usage\":{\"prompt_tokens\":" + prompt + ",\"completion_tokens\":" + completion
+    + ",\"prompt_tokens_details\":{\"cached_tokens\":" + cached + ",\"cache_write_tokens\":" + written + "}}}" };
+}
+
+/// Every request is kept, in order, and answered.
+void Recording() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body, Seq = Sent.Count() };
+    return SaysAfterCaching(100, 0, 0, 10);
+  });
+}
+
+List<string> Bodies() { return Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList(); }
+
+/// The `prompt_cache_key` a body carries, or "" when it carries none.
+string KeyIn(string body) {
+  var at = body.IndexOf("\"prompt_cache_key\":\"");
+  if (at < 0) { return ""; }
+  var start = at + 20;
+  return body.Substring(start, body.IndexOf("\"", start) - start);
+}
+
+LlmMessage Says(string role, string text, LlmCacheStability stability) {
+  return new LlmMessage { Role = role, Stability = stability, Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = text } ] };
+}
+
+/// A cook's conversation: the box's instructions `Shared`, the recipe being cooked `Session`, an earlier turn `Session`
+/// and the question `Turn`.
+LlmRequest Cooking(string instructions, string question) {
+  var request = new LlmRequest();
+  request.SystemSegments.Add(new LlmSystemSegment { Content = instructions });
+  request.SystemSegments.Add(new LlmSystemSegment { Content = "The recipe: dal.", Stability = LlmCacheStability.Session });
+  request.Messages.Add(Says("user", "Red lentils?", LlmCacheStability.Session));
+  request.Messages.Add(Says("assistant", "Yes, red.", LlmCacheStability.Session));
+  request.Messages.Add(Says("user", question, LlmCacheStability.Turn));
+  return request;
+}
+
+/// ⭐ A request with reused content carries a `prompt_cache_key` — the same on every turn of the session, whatever the
+/// turn asks; another prefix, another key — and its prompt goes out most stable first. A request with nothing reused,
+/// and any endpoint other than OpenAI's own, carries none.
+[Test(CacheKeys)]
+void openai_gets_a_prompt_cache_key_and_the_stable_prefix_first() {
+  Recording();
+  await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(Cooking("You help somebody cook.", "And the onions?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(Cooking("You help somebody bake.", "How long?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(RequestOf("How long do lentils take?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Local" });
+  var bodies = Bodies();
+
+  var key = KeyIn(bodies[0]);
+  Assert.Equal(32, key.Length);
+  Assert.Equal(key, KeyIn(bodies[1]));
+  Assert.True(KeyIn(bodies[2]) != key);
+  Assert.Equal("", KeyIn(bodies[3]));
+  Assert.Equal("", KeyIn(bodies[4]));
+  // Stable first: the instructions, then the recipe, then the conversation, then the question.
+  var body = bodies[0];
+  Assert.True(body.IndexOf("You help somebody cook.") < body.IndexOf("The recipe: dal."));
+  Assert.True(body.IndexOf("The recipe: dal.") < body.IndexOf("Red lentils?"));
+  Assert.True(body.IndexOf("Yes, red.") < body.IndexOf("How long?"));
+}
+
+/// ⛔ What gpt-5.6 writes to its cache is billed at 1.25 times input, and is settled at that — never as plain input:
+/// whole and streamed, from the model's declared price, whose cache prices come from how OpenAI caches it (a read at
+/// 0.1, a write at 1.25).
+/// ⛔ AND BESIDE THE PROMPT: no OpenAI page says Chat Completions' `prompt_tokens` holds
+/// `cache_write_tokens`, so the writes are not subtracted from it — ordinary input is `prompt − cached` — and a count can
+/// only be over, never under. A row whose writes do not fit inside its prompt (what would prove them beside) is settled
+/// whole, and the prompt is held at input PLUS the write, so even a prompt written whole settles within its hold.
+[Test(CacheKeys)]
+void gpt_5_6_cache_writes_are_settled_at_the_write_rate() {
+  Http.Post.Stub((url, body, headers) => SaysAfterCaching(3000, 1000, 1500, 100));
+  var request = Cooking("You help somebody cook.", "How long?");
+  request.MaxTokens = 100;
+  var reserved = Llm.ReserveFor(request, "Writer");
+  var answered = await Llm.Complete(request, new LlmCall { Model = "Writer" });
+
+  var row = ModelCall.Single(c => c.Call == answered.Call);
+  Assert.Equal(2000, row.InputTokens);
+  Assert.Equal(1000, row.CacheReadTokens);
+  Assert.Equal(1500, row.CacheWriteTokens);
+  // 2000 × 1 + 1000 × 0.1 + 1500 × 1.25 + 100 × 8 — not 500 × 1 + …, the 3275 that taking the writes as inside gives.
+  Assert.Equal(4775, row.CostMicros);
+  Assert.Equal(reserved, row.ReservedMicros);
+
+  // Writes that do not fit inside the prompt: all of them settled, none clamped. 400 × 1 + 600 × 0.1 + 800 × 1.25
+  Http.Post.Stub((url, body, headers) => SaysAfterCaching(1000, 600, 800, 0));
+  var asked = await Llm.Complete(RequestOf("How long?"), new LlmCall { Model = "Writer" });
+  var beside = ModelCall.Single(c => c.Call == asked.Call);
+  Assert.Equal(400, beside.InputTokens);
+  Assert.Equal(800, beside.CacheWriteTokens);
+  Assert.Equal(1460, beside.CostMicros);
+
+  // The whole prompt written: input and write on every token, within what was held.
+  var prompt = EstimateTokens(request);
+  Http.Post.Stub((url, body, headers) => SaysAfterCaching(prompt, 0, prompt, 100));
+  var written = await Llm.Complete(request, new LlmCall { Model = "Writer" });
+  var whole = ModelCall.Single(c => c.Call == written.Call);
+  Assert.Equal(prompt, whole.InputTokens);
+  Assert.Equal(prompt, whole.CacheWriteTokens);
+  Assert.True(whole.CostMicros <= whole.ReservedMicros, whole.CostMicros.ToString() + " > " + whole.ReservedMicros.ToString());
+
+  Http.StreamEvents.Stub((url, body, headers) => StreamedAfterCaching());
+  LlmStreamEvent? closing = null;
+  await foreach (var e in Llm.Stream(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Writer" })) {
+    if (e.Kind == LlmStreamEventKind.MessageComplete) { closing = e; }
+  }
+  Assert.Equal(2000, closing!.InputTokens);
+  Assert.Equal(1500, closing!.CacheCreationTokens);
+  Assert.Equal(1000, closing!.CacheReadTokens);
+}
+
+/// The same answer, streamed: the usage on the last chunk.
+List<string> StreamedAfterCaching() {
+  return [
+    "{\"choices\":[{\"delta\":{\"content\":\"Twenty minutes.\"}}]}",
+    "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+    "{\"choices\":[],\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":1000,\"cache_write_tokens\":1500}}}",
+    "[DONE]",
+  ];
+}
+
+LlmCaching CachingOf(string model, string baseUrl) {
+  var declared = new LlmModel { Name = "Any", Client = new OpenAiClient { BaseUrl = baseUrl }, Model = model };
+  return declared.Caching();
+}
+
+/// ⭐ How OpenAI caches each model, from its price list by name: gpt-5.6 and gpt-6 write for 30 minutes at 1.25 times
+/// input; gpt-5 to gpt-5.5 write for free; each reads at its own factor. A model the list does not name, and any other
+/// endpoint: `None`, priced conservatively.
+[Test(CacheKeys)]
+void caching_by_model_from_the_price_list() {
+  var openai = "https://api.openai.com";
+  var sol = CachingOf("gpt-5.6-sol", openai);
+  Assert.Equal(LlmCacheKind.Automatic, sol.Kind);
+  Assert.Equal(1, sol.Lifetimes.Count);
+  Assert.Equal(30, sol.Lifetimes[0].Minutes);
+  Assert.Equal(1.25m, sol.Lifetimes[0].WriteFactor);
+  Assert.Equal(1024, sol.MinimumTokens);
+  Assert.Equal(0.1m, sol.ReadFactor);
+  Assert.Equal(0.05m, CachingOf("gpt-6.1-terra", openai).ReadFactor);
+  Assert.Equal(0.05m, CachingOf("gpt-6.2-astra", openai).ReadFactor);
+  Assert.Equal(0.1m, CachingOf("gpt-6-astra", openai).ReadFactor);
+  Assert.Equal(1.25m, CachingOf("gpt-6-luna", openai).Lifetimes[0].WriteFactor);
+  var five = CachingOf("gpt-5-mini", openai);
+  Assert.Equal(1m, five.Lifetimes[0].WriteFactor);
+  Assert.Equal(0.1m, five.ReadFactor);
+  Assert.Equal(1m, CachingOf("gpt-5.5", openai).Lifetimes[0].WriteFactor);
+  Assert.Equal(0.25m, CachingOf("gpt-4.1-mini", openai).ReadFactor);
+  Assert.Equal(0.5m, CachingOf("gpt-4o-2024-08-06", openai).ReadFactor);
+  Assert.Equal(0.25m, CachingOf("o3", openai).ReadFactor);
+  foreach (var unnamed in ["o3-mini", "o1", "o1-mini", "o4-mini", "o3-pro", "gpt-5.5-pro", "gpt-6", "gpt-7-sol"]) {
+    Assert.Equal(LlmCacheKind.None, CachingOf(unnamed, openai).Kind);
+  }
+  Assert.Equal(LlmCacheKind.None, CachingOf("gpt-5.6-terra", "https://models.annex.example").Kind);
+}
+
+/// ⛔ A cached read is never settled below its bill. o3's is priced as OpenAI's list says, a quarter of input; o3-mini's
+/// list names no cached-input price, so its read is priced at input — not below the half that is said to be billed.
+[Test(CacheKeys)]
+void o3_mini_settles_a_cached_read_never_below_its_bill() {
+  Http.Post.Stub((url, body, headers) => SaysAfterCaching(3000, 1000, 0, 0));
+  var o3 = await Llm.Complete(RequestOf("Plan the week's meals."), new LlmCall { Model = "Reasoner" });
+  // 2000 × 2 + 1000 × 0.5
+  Assert.Equal(4500, ModelCall.Single(c => c.Call == o3.Call).CostMicros);
+  var mini = await Llm.Complete(RequestOf("Plan the week's meals."), new LlmCall { Model = "SmallReasoner" });
+  var row = ModelCall.Single(c => c.Call == mini.Call);
+  Assert.Equal(1000, row.CacheReadTokens);
+  // 2000 × 1.1 + 1000 × 1.1 — not below 2000 × 1.1 + 1000 × 0.55, what a read at half of input would bill.
+  Assert.Equal(3300, row.CostMicros);
+}
+
+/// ⛔ A model behind another endpoint declares nothing (`None`), and may still cache by itself and bill the write — gpt-5.6
+/// behind a gateway writes even a one-off prompt at 1.25 times input. So every call to it is held at the dearest write
+/// price, and what it settles at is never above what was held.
+[Test(CacheKeys)]
+void a_one_off_to_a_provider_that_declares_nothing_is_held_at_the_dearest_write() {
+  var words = "How long do lentils take?";
+  for (var i = 0; i < 400; i++) { words = words + " and beans"; }
+  var request = RequestOf(words);
+  request.MaxTokens = 10;
+  var prompt = EstimateTokens(request);
+  Http.Post.Stub((url, body, headers) => SaysAfterCaching(prompt, 0, prompt, 10));
+  var answered = await Llm.Complete(request, new LlmCall { Model = "Proxied" });
+  var row = ModelCall.Single(c => c.Call == answered.Call);
+  Assert.Equal(prompt, row.CacheWriteTokens);
+  Assert.True(row.CostMicros <= row.ReservedMicros, row.CostMicros.ToString() + " > " + row.ReservedMicros.ToString());
+  Assert.Equal(Llm.ReserveFor(request, "Proxied"), row.ReservedMicros);
+}
+
+/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `InputWindowOf` falls back to): the
+/// "Maximum input tokens" of its page on OpenAI's site where it gives one, else its context window; a dated snapshot as its
+/// model; none for a model the pages are not read for, nor from a client pointed at another endpoint.
+[Test]
+void an_openai_model_says_the_window_its_page_gives_it_and_another_endpoint_none() {
+  Assert.Equal(922000, new LlmModel { Name = "Any", Client = new OpenAiClient(), Model = "gpt-6.2-sol" }.DeclaredInputWindow());
+  Assert.Equal(272000, new LlmModel { Name = "Any", Client = new OpenAiClient(), Model = "gpt-5-2025-08-07" }.DeclaredInputWindow());
+  Assert.Equal(128000, new LlmModel { Name = "Any", Client = new OpenAiClient(), Model = "gpt-4o" }.DeclaredInputWindow());
+  Assert.Equal(0, new LlmModel { Name = "Any", Client = new OpenAiClient(), Model = "gpt-5-pro" }.DeclaredInputWindow());
+  Assert.Equal(0, new LlmModel { Name = "Any", Client = new OpenAiClient { BaseUrl = "https://proxy.example/v1" }, Model = "gpt-4o" }.DeclaredInputWindow());
+}

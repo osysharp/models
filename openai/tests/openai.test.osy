@@ -129,3 +129,33 @@ void a_pdf_goes_out_as_a_file_part_and_a_photo_as_an_image_url() {
     + Convert.ToBase64String(Text.ToBytes("%PDF card")) + "\"}")));
   Assert.True(bodies.Any(b => b.Contains("\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,")));
 }
+
+/// ⭐ OpenAI takes a tool's result only straight after the message that called it: a round whose results come with words
+/// and a photo sends the `tool` message first, and the note and the photo after it, as a user message of parts.
+[Test(Keys)]
+void a_tools_result_comes_straight_after_its_call_and_words_and_files_after_it() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body };
+    return Says("Yes, on the second shelf.", 300, 0, 10);
+  });
+  Assert.Equal("Yes, on the second shelf.", AnswerFromThePantry().Response.Content.Single().Text);
+  var body = Sent.Single().Body;
+  var call = body.IndexOf("\"tool_calls\":");
+  var result = body.IndexOf("\"role\":\"tool\"");
+  var note = body.IndexOf("A photo of the shelf:");
+  Assert.True(call > 0 && result > call && note > result, body);
+  Assert.Contains("\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,", body);
+}
+
+/// ⭐ A model that reads no file is never sent one: o3-mini is passed over, and with no other model the call is refused,
+/// naming what it lacked — nothing goes out.
+[Test(Keys)]
+void a_model_that_reads_no_file_is_never_sent_one() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body };
+    return Says("{\"Title\":\"Dal\",\"Serves\":4,\"Minutes\":35,\"Vegetarian\":true}", 800, 0, 40);
+  });
+  Assert.StartsWith("Osysharp.Llm.LlmRouteDenied|No model this call may go to reads the files it carries (SmallReasoner reads no PDF).",
+    ReadRecipeFileOnO3Mini());
+  Assert.Equal(0, Sent.Count());
+}

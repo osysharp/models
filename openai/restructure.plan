@@ -1,0 +1,53 @@
+# restructure.plan — Osysharp.Models.OpenAi
+# Written by `osy restructure --plan`. It changes no source: review it in a diff, then choose
+#   a home: add `pin <Name> -> <Type>` under "pins";
+#   a name: edit the third column of its line in the rename list;
+#   a class or an actor stays a type where it is: add `keep <Name>` under "pins";
+#   a narrower member: add `private <Name>` or `internal <Name>` under "pins" (the tool never narrows by itself).
+# Run `osy restructure --plan` again: it keeps your lines and checks each one.
+# `osy restructure --apply` moves exactly the rows below, and refuses a plan the code no longer gives.
+#
+# folder: the whole package
+# 11 declarations: 10 given a home (0 as instance members, 0 beside their type), 0 tied, 0 with no home, 1 stay.
+# names: 10 renamed, 0 need a name, 0 keep theirs.
+
+## docs — 1 page read, 4 osy samples: rewritten by --apply through the same map; a part of a sample that does not parse is left as it is
+README.md
+# left untouched, does not parse as Osy#: README.md:68
+
+## homes — name, kind, home, as; why; how many references name it
+OpenAiChatRequest          class     -> OpenAiClient        nested class        # its users · 1 reference in 1 file
+OpenAiChatResponse         class     -> OpenAiClient        nested class        # its users · 1 reference in 1 file
+OpenAiChoice               class     -> OpenAiClient        nested class        # its users · 2 references in 1 file
+OpenAiPromptTokensDetails  class     -> OpenAiClient        nested class        # its users · 1 reference in 1 file
+OpenAiResponseMessage      class     -> OpenAiClient        nested class        # its users · 2 references in 1 file
+OpenAiStreamChunk          class     -> OpenAiClient        nested class        # its users · 1 reference in 1 file
+OpenAiStreamOptions        class     -> OpenAiClient        nested class        # its users · 2 references in 2 files
+OpenAiToolCall             class     -> OpenAiClient        nested class        # its users · 2 references in 2 files
+OpenAiToolCallFunction     class     -> OpenAiClient        nested class        # its users · 1 reference in 1 file
+OpenAiUsage                class     -> OpenAiClient        nested class        # its users · 5 references in 2 files
+
+## stays
+OpenAiClient               class     # a class with behaviour stays its own type
+
+## ties — nothing is guessed: each stays where it is until you pin it
+
+## no home — nothing ties it to one of the folder's types; it stays
+
+## could be instance — its first parameter is its home, but it is published by name, a saga undo calls it, it has overloads or a caller passes null, so it stays static
+
+## could be private — every reference is inside its home; the tool never narrows, a reviewer may (`private <Name>` under "pins")
+
+## pins
+
+## rename list — old name, the tool's proposal, the name it gets. Edit the third column to choose another.
+OpenAiChatRequest          OpenAiClient.ChatRequest                OpenAiClient.ChatRequest
+OpenAiChatResponse         OpenAiClient.ChatResponse               OpenAiClient.ChatResponse
+OpenAiChoice               OpenAiClient.OpenAiChoice               OpenAiClient.Choice                     # needs a name: one word (candidate `Choice`); yours
+OpenAiPromptTokensDetails  OpenAiClient.PromptTokensDetails        OpenAiClient.PromptTokensDetails
+OpenAiResponseMessage      OpenAiClient.ResponseMessage            OpenAiClient.ResponseMessage
+OpenAiStreamChunk          OpenAiClient.StreamChunk                OpenAiClient.StreamChunk
+OpenAiStreamOptions        OpenAiClient.StreamOptions              OpenAiClient.StreamOptions
+OpenAiToolCall             OpenAiClient.ToolCall                   OpenAiClient.ToolCall
+OpenAiToolCallFunction     OpenAiClient.ToolCallFunction           OpenAiClient.ToolCallFunction
+OpenAiUsage                OpenAiClient.OpenAiUsage                OpenAiClient.Usage                      # needs a name: one word (candidate `Usage`); yours

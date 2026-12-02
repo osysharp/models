@@ -45,3 +45,29 @@ LlmResult AskWithPantry(string question, LlmToolChoice choice) {
   if (choice == LlmToolChoice.Named) { request.ToolChoiceName = "in_pantry"; }
   return await Llm.Complete(request, new LlmCall());
 }
+
+/// The turn after the pantry tool answered: its result, then a note and a photo of the shelf in the same message — what
+/// an agent's round sends when a tool hands back a file.
+LlmResult AnswerFromThePantry() {
+  var request = RequestOf("Do I have cumin?", "You help somebody cook from what they have.");
+  request.Tools.Add(new LlmToolDefinition {
+    Name = "in_pantry", Description = "Whether an ingredient is in the pantry.",
+    InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"ingredient\":{\"type\":\"string\"}},\"required\":[\"ingredient\"]}",
+  });
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = [
+    new LlmContentBlock { Kind = LlmBlockKind.ToolUse, ToolUseId = "call_1", ToolName = "in_pantry", InputJson = "{\"ingredient\":\"cumin\"}" } ] });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [
+    new LlmContentBlock { Kind = LlmBlockKind.ToolResult, ToolUseId = "call_1", ResultJson = "true" },
+    new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "A photo of the shelf:" },
+    Llm.FileBlock("image/png", Text.ToBytes("png shelf")) ] });
+  return await Llm.Complete(request, new LlmCall());
+}
+
+/// A recipe read off a PDF by o3-mini, which reads no file: what it was refused.
+[SuppressWarning("observability-catch-without-log")]
+string ReadRecipeFileOnO3Mini() {
+  try {
+    await Llm.Extract<Recipe>(Llm.FileBlock("application/pdf", Text.ToBytes("%PDF card")), "", new LlmCall { Model = "SmallReasoner" });
+    return "read";
+  } catch (Exception e) { return e.Type + "|" + e.Message; }
+}

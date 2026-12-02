@@ -1,0 +1,16 @@
+# restructure.map — written by `osy restructure --apply`: old key -> new key, one line per moved declaration.
+# Read by the deploy and by repository checks that key by name. Keep it until the deployed move has passed them.
+Osysharp.Models.Anthropic.AnthropicBlock -> Osysharp.Models.Anthropic.AnthropicClient.Block
+Osysharp.Models.Anthropic.AnthropicCacheCreation -> Osysharp.Models.Anthropic.AnthropicClient.CacheCreation
+Osysharp.Models.Anthropic.AnthropicMarks -> Osysharp.Models.Anthropic.AnthropicClient.Marks
+Osysharp.Models.Anthropic.AnthropicMessageRequest -> Osysharp.Models.Anthropic.AnthropicClient.MessageRequest
+Osysharp.Models.Anthropic.AnthropicMessageResponse -> Osysharp.Models.Anthropic.AnthropicClient.MessageResponse
+Osysharp.Models.Anthropic.AnthropicPlace -> Osysharp.Models.Anthropic.AnthropicClient.Place
+Osysharp.Models.Anthropic.AnthropicRawMessageResponse -> Osysharp.Models.Anthropic.AnthropicClient.RawMessageResponse
+Osysharp.Models.Anthropic.AnthropicRawStreamEvent -> Osysharp.Models.Anthropic.AnthropicClient.RawStreamEvent
+Osysharp.Models.Anthropic.AnthropicSentBlock -> Osysharp.Models.Anthropic.AnthropicClient.SentBlock
+Osysharp.Models.Anthropic.AnthropicServerToolUsage -> Osysharp.Models.Anthropic.AnthropicClient.ServerToolUsage
+Osysharp.Models.Anthropic.AnthropicStreamDelta -> Osysharp.Models.Anthropic.AnthropicClient.StreamDelta
+Osysharp.Models.Anthropic.AnthropicStreamEvent -> Osysharp.Models.Anthropic.AnthropicClient.StreamEvent
+Osysharp.Models.Anthropic.AnthropicStreamMessage -> Osysharp.Models.Anthropic.AnthropicClient.StreamMessage
+Osysharp.Models.Anthropic.AnthropicUsage -> Osysharp.Models.Anthropic.AnthropicClient.Usage

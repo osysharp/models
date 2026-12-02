@@ -8,16 +8,17 @@
 // setting on the registration, so the app names its own secret (`Client = new AnthropicClient { ApiKey = Secret.Mine }`)
 // and this package never learns which.
 package Osysharp.Models.Anthropic {
-  version "1.8.0";
+  version "2.0.0";
   minPlatform "0.27.0";
   summary     "the Anthropic Messages API as a model provider for Osysharp.Llm — complete and stream, with prompt caching, tool choice and structured output.";
 
   model "model/*.osy";
   tests "tests";
+  layout "Osysharp.Models.Anthropic" members;
   use Osysharp.Http;
-  // At least 3.14, the first where a provider says which efforts a model takes (`ILlmClient.EffortsOf`): a bare `@3` is
-  // answered by the Llm a platform carries.
-  use Osysharp.Llm@3.14;
+  // Llm 4: the pieces of a request say how long they are reused (`LlmCacheStability`) and this kit places the cache marks
+  // from them (`ILlmClient.CachingOf`).
+  use Osysharp.Llm@4.3;
 
   egress "api.anthropic.com";
 }

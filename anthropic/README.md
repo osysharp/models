@@ -23,7 +23,7 @@ It has no user interface, so there is nothing to screenshot: it is where a model
 app Support {
   model "**/*.osy";
   use Osysharp.Llm@3;
-  use Osysharp.Models.Anthropic@1 { egress "api.anthropic.com"; }
+  use Osysharp.Models.Anthropic@2 { egress "api.anthropic.com"; }
 }
 ```
 
@@ -63,28 +63,31 @@ A request's web search and web fetch (`LlmRequest.ServerTools`) go out as Anthro
 (`LlmModel.Efforts()`) and whether it thinks (`LlmModel.Thinks()`), from Anthropic's table by the model's family, so a
 dated or cloud-platform id answers as its family: every current model takes all five; Opus 4.6 and Sonnet 4.6 have no
 `XHigh`; Opus 4.5 goes up to `High` and is sent no thinking; Sonnet 4.5, Haiku 4.5 and older take none. An effort a model
-does not take goes out as the highest below it that it does, or not at all. Anthropic's own blocks — a search, what it
-found, the model's thinking with its signature — come back whole and go back as they came; see
+does not take goes out as the highest below it that it does, or not at all. Each model also says which of Anthropic's web
+tools it runs (`LlmModel.ServerTools()`), from Anthropic's supported-model lists by family: both on every Claude 5
+model, Opus 4.5 to 4.8, Sonnet 4.5 and 4.6 and Haiku 4.5; none on older models or an Amazon Bedrock id; web search alone
+on a Google Cloud id (`…@date`). A request offering a tool a model does not run is never sent to it. Anthropic's own
+blocks — a search, what it found, the model's thinking with its signature — come back whole and go back as they came,
+also on a later request that no longer offers the tool; a search Anthropic left waiting keeps its tool offered. See
 [`Osysharp.Llm`](../llm) and `osy docs agent-llm-calls#web-tools`.
 
 ## What it does, and what it deliberately does not
 
-- **Prompt caching.** A breakpoint goes on the last tool when the request asks for it (`CacheTools`), on a system segment
-  that asks for one (`LlmSystemSegment.CacheBreakpoint`), and on the last cacheable block of a message marked
-  `LlmMessage.CacheBreakpoint` (text, image, document, tool call or tool result; never a thinking block or one of the
-  provider's own). The end of each cacheable stability tier of the system prompt carries one too, in a slot the request
-  leaves, when what it covers — the tools first, then the system prompt up to there — is at least the model's own
-  minimum: 512 tokens on the newest models, up to 4096 on some older ones (Anthropic's prompt-caching table, read by the
-  model's family, so `claude-opus-4-20250514` and a cloud platform's `…claude-haiku-4-5-20251001-v1:0` get their own).
-  Anthropic accepts a breakpoint below the minimum and caches nothing there. Each lasts five minutes, Anthropic's default
-  (`{"type":"ephemeral"}`), or an hour (`LlmCacheLifetime.OneHour`, sent as `"ttl":"1h"`). Anthropic takes an hour's
-  breakpoints only before every five minutes' one: the Llm kit refuses a request whose own breakpoints break that, and a
-  tier's end is placed only where it keeps it. Usage reports the hour's writes apart
-  (`cache_creation.ephemeral_1h_input_tokens`), and the meter prices them at `LlmPrice.CacheWriteHour`; usage that does
-  not break the writes down is priced as an hour's when the request sent any breakpoint lasting an hour, so a call is
-  never settled below what Anthropic may bill. All are hints on
-  the request — a provider without prompt caching ignores them correctly — and this one honours them. Anthropic takes at
-  most four breakpoints a request; the Llm kit refuses more, and the agents kit keeps its work inside that.
+- **Prompt caching, placed from the levels.** Every piece of a request says how long it is reused
+  (`LlmCacheStability`: `Shared`, `Session`, `Turn`), and this kit places Anthropic's `cache_control` marks from that:
+  an hour (`"ttl":"1h"`) at the end of the `Shared` content and at the end of the `Session` content, an hour where the
+  system meets a conversation that goes on at the same level, and five minutes (`{"type":"ephemeral"}`) on the last
+  block when tools are offered and the model may call one — the round, so a tool loop reads its earlier rounds from the
+  cache. At most four marks, every hour before the five minutes, never on a thinking block or another block Anthropic
+  made: a mark goes on the last block that can take one. `LlmModel.Caching()` says it: explicit marks, five minutes at
+  1.25 and an hour at 2 times input, a read at 0.1 (0.05 on Opus 5.5 and Sonnet 5.5, 0.025 on Fable 5.1, 5.2 and Mythos
+  5.1, 5.2), and the shortest prefix that caches by the model's family — 512 tokens on the newest models, up to 4096 on
+  some older ones (Anthropic's prompt-caching table, so `claude-opus-4-20250514` and a cloud platform's
+  `…claude-haiku-4-5-20251001-v1:0` get their own). A mark over less is accepted and caches nothing. Usage reports the
+  hour's writes apart (`cache_creation.ephemeral_1h_input_tokens`), and the meter prices them at
+  `LlmPrice.CacheWriteHour`; usage that does not break the writes down is priced as an hour's when the request sent a
+  mark lasting an hour, so a call is never settled below what Anthropic may bill. A one-off system prompt is `Shared`
+  too and pays the hour's write once: say `Turn` on it when nothing will ask it again.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
   `Llm.Decide<T>` set), it goes out as `output_config.format` of type `json_schema`. The answer comes back as one text
   block whose text is the JSON.
@@ -103,7 +106,7 @@ found, the model's thinking with its signature — come back whole and go back a
 
 ## Source
 
-`model/AnthropicClient.osy` is the client; `model/AnthropicWire.osy` is the request body as a typed class plus
+`model/AnthropicClient.osy` is the client; `model/AnthropicClient.osy` is the request body as a typed class plus
 Anthropic's response JSON, with `[ExternalName]` on each field so the class names stay Osy#'s and the wire stays
 Anthropic's.
 
@@ -177,19 +180,19 @@ void writes_reported_without_how_long_they_last_are_settled_at_the_hours_rate_wh
   UnitOfWork.Commit();
   Http.Post.Stub((url, body, headers) => WroteWithoutSayingHowLong(3000));
 
-  var hour = await Llm.Complete(Marked(LlmCacheLifetime.OneHour), new LlmCall());
+  var hour = await Llm.Complete(Marked(true), new LlmCall());
   Assert.Equal(3000, hour.Response.CacheCreationHourTokens);
   var hourRow = ModelCall.Single(c => c.Call == hour.Call);
   Assert.Equal(3000, hourRow.CacheWriteHourTokens);
   Assert.Equal(6150, hourRow.CostMicros);                     // 100 × 1 + 10 × 5 + 3000 × 2
 
-  var five = await Llm.Complete(Marked(LlmCacheLifetime.FiveMinutes), new LlmCall());
+  var five = await Llm.Complete(Marked(false), new LlmCall());
   var fiveRow = ModelCall.Single(c => c.Call == five.Call);
   Assert.Equal(0, fiveRow.CacheWriteHourTokens);
   Assert.Equal(3900, fiveRow.CostMicros);                     // 100 × 1 + 10 × 5 + 3000 × 1.25
 
   Http.StreamEvents.Stub((url, body, headers) => StreamedWithoutSayingHowLong(3000));
-  var streamed = StreamedTurn(Marked(LlmCacheLifetime.OneHour));
+  var streamed = StreamedTurn(Marked(true));
   Assert.Equal(3000, streamed.CacheCreationHourTokens);
 }
 ```
@@ -199,21 +202,24 @@ From [`tests/cache-prices.test.osy`](tests/cache-prices.test.osy).
 ```osy
 using Osysharp.Llm;
 using Osysharp.Http;
+using Osysharp.Models.Anthropic;
 using FerryDesk;
 
 [Test(CachingDesk)]
-void a_short_system_prompt_after_a_long_tool_list_carries_its_breakpoint() {
-  Http.Post.Stub((url, body, headers) => {
-    new Sent { Body = body, Seq = Sent.Count() };
-    return SaysAfterWriting("The 14:10.", 0, 0);
-  });
-  var standing = Standing(400);
-  await Llm.Complete(DeskRequest(standing, true), new LlmCall());
-  await Llm.Complete(DeskRequest(standing, false), new LlmCall());
-  var bodies = Bodies();
+void the_designer_conversation_gets_four_marks_with_their_lifetimes() {
+  Recording();
+  await Llm.Complete(DesignerTurn(), new LlmCall());
+  var body = Bodies()[0];
 
-  Assert.Contains("{\"type\":\"text\",\"text\":" + JsonSerializer.Serialize(standing) + ",\"cache_control\":{\"type\":\"ephemeral\"}}", bodies[0]);
-  Assert.DoesNotContain("cache_control", bodies[1]);
+  Assert.Contains(Text("You design ferry timetables.") + Hour(), body);
+  Assert.Contains(Text("The product: the Gotland line.") + "}", body);
+  Assert.Contains(Text("The design: two sailings a day.") + Hour(), body);
+  Assert.Contains(Text("At 23:00?") + "}", body);
+  Assert.Contains(Text("Added the 23:00.") + Hour(), body);
+  Assert.Contains(Text("And on Sundays?") + FiveMinutes(), body);
+  Assert.Equal(4, Marks(body));
+  Assert.Equal(3, HourMarks(body));
+  Assert.True(body.IndexOf("\"ttl\":\"1h\"", body.IndexOf("And on Sundays?")) < 0);
 }
 ```
 

@@ -1,5 +1,5 @@
-// Osysharp.Models.Anthropic — which efforts a model takes, and whether it thinks: what `LlmModel.Efforts()` and
-// `Thinks()` say, and that a call does what they say. `Http.Post.Stub` stands in for the API, as in anthropic.test.osy:
+// Osysharp.Models.Anthropic — which efforts a model takes, whether it thinks, and which of Anthropic's own web tools it
+// runs: what `LlmModel.Efforts()`, `Thinks()` and `ServerTools()` say, and that a call does what they say. `Http.Post.Stub` stands in for the API, as in anthropic.test.osy:
 // nothing is sent.
 using Osysharp.Llm;
 using Osysharp.Http;
@@ -71,4 +71,48 @@ void a_dated_id_takes_the_efforts_of_its_family() {
   var sent = SentAt("Opus45", LlmEffort.XHigh);
   Assert.Contains("\"output_config\":{\"effort\":\"high\"}", sent);
   Assert.DoesNotContain("thinking", sent);
+}
+
+// ── which of the provider's own tools a model runs (PLATFORM-948) ───────────────────────────────────────────────────
+
+/// A model's web tools, as one line: "WebSearch,WebFetch".
+string Runs(LlmModel model) { return string.Join(",", model.ServerTools().Select(k => k.ToString())); }
+
+/// The question asked of the desk's model `name`, offering it one use of `kind`: the answer, or the refusal's type.
+[SuppressWarning("observability-catch-without-log")]
+string OfferedTo(string name, LlmServerToolKind kind) {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return new HttpResponse { StatusCode = 200, Body = "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],"
+      + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}" };
+  });
+  var request = RequestOf("When is the next ferry from Visby?");
+  request.ServerTools.Add(new LlmServerTool { Kind = kind, MaxUses = 1 });
+  try { return (await Llm.Complete(request, new LlmCall { Model = name })).Text(); }
+  catch (Exception e) { return e.Type; }
+}
+
+/// ⭐ PLATFORM-948. A model lists the web tools it runs, from Anthropic's list by its family, so a dated id answers as its
+/// family; a model off the list runs none, an Amazon Bedrock id none, a Google Cloud id web search alone. What the model
+/// says is what a call does: a request offering a tool the model does not run is refused before anything is held, sent
+/// or metered, and one it runs goes out — on Google Cloud as the first web search, the only one offered there.
+[Test(EffortDesk)]
+void a_model_lists_the_web_tools_it_runs_and_a_call_offering_another_is_never_sent() {
+  var client = new AnthropicClient();
+  Assert.Equal("WebSearch,WebFetch", Runs(DeskModel("Desk")));
+  Assert.Equal("WebSearch,WebFetch", Runs(new LlmModel { Client = client, Model = "claude-haiku-4-5-20251001" }));
+  Assert.Equal("WebSearch,WebFetch", Runs(new LlmModel { Client = client, Model = "claude-fable-5-2" }));
+  Assert.Equal("", Runs(DeskModel("Opus4")));
+  Assert.Equal("", Runs(new LlmModel { Client = client, Model = "claude-3-5-haiku-20241022" }));
+  Assert.Equal("", Runs(DeskModel("Haiku45")));
+  Assert.Equal("WebSearch", Runs(DeskModel("Opus45")));
+  Assert.Equal("", Runs(new LlmModel { Model = "claude-opus-5-5" }));
+
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedTo("Opus4", LlmServerToolKind.WebSearch));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedTo("Opus45", LlmServerToolKind.WebFetch));
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(0, ModelCall.Count());
+
+  Assert.Equal("The 14:10.", OfferedTo("Opus45", LlmServerToolKind.WebSearch));
+  Assert.Contains("\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":1}]", Sent.Single().Body);
 }

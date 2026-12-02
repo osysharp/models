@@ -19,4 +19,6 @@ app.Llm = new LlmSetup {
     // Opus 4.5 by its dated id on Google Cloud: it takes an effort up to `high`, and thinks only with a budget.
     new LlmModel { Name = "Opus45", Client = new AnthropicClient { ApiKey = Secret.Anthropic }, Model = "claude-opus-4-5@20251101" },
   ],
+  // A key whose client says nothing of how it caches: a call on it is held otherwise than on the model's own client.
+  Keys = [ new LlmKey { Id = "scripted", Client = new ScriptedModel { Name = "key:scripted" } } ],
 };

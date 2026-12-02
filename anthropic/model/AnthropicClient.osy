@@ -51,8 +51,8 @@ public class AnthropicClient : ILlmClient {
                         "application/json", Headers(false));
       if (!r.IsSuccess) { throw new ExternalServiceException(Failure(r.StatusCode, r.Body)); }
 
-      var leg = JsonSerializer.Deserialize<AnthropicMessageResponse>(r.Body);
-      foreach (var raw in JsonSerializer.Deserialize<AnthropicRawMessageResponse>(r.Body).Content) {
+      var leg = JsonSerializer.Deserialize<MessageResponse>(r.Body);
+      foreach (var raw in JsonSerializer.Deserialize<RawMessageResponse>(r.Body).Content) {
         var block = BlockOf(raw);
         if (block != null) { answer.Content.Add(block!); }
       }
@@ -82,28 +82,20 @@ public class AnthropicClient : ILlmClient {
   }
 
   /// Of a leg's cache writes, those that last an hour (`usage.cache_creation.ephemeral_1h_input_tokens`).
-  int HourWrites(AnthropicUsage usage, LlmRequest request) {
+  int HourWrites(Usage usage, LlmRequest request) {
     if (usage.CacheCreation != null) { return usage.CacheCreation!.HourTokens ?? 0; }
     return UnbrokenHourWrites(request, usage.CacheCreationInputTokens ?? 0);
   }
 
   /// ⛔ NEVER SETTLED BELOW WHAT ANTHROPIC MAY BILL. When the usage gives the cache writes (`cache_creation_input_tokens`)
-  /// but not how long each lasts (`cache_creation`), a request that sent any breakpoint that lasts an hour counts every
-  /// write as an hour's, the dearer rate; one that sent none, as five minutes'.
+  /// but not how long each lasts (`cache_creation`), a request that sent any mark that lasts an hour counts every write as
+  /// an hour's, the dearer rate; one that sent none, as five minutes'.
   int UnbrokenHourWrites(LlmRequest request, int writes) { return SendsAnHour(request) ? writes : 0; }
 
-  /// Whether the request goes out with a cache breakpoint that lasts an hour: after the tools, on a system segment (as
-  /// `SegmentBreakpoints` places them) or on a message.
+  /// Whether the request goes out with a cache mark that lasts an hour (`MarksOf`: it holds `Shared` or `Session` content).
   bool SendsAnHour(LlmRequest request) {
-    if (request.CacheTools && request.Tools.Count > 0 && request.CacheToolsLifetime == LlmCacheLifetime.OneHour) { return true; }
-    if (request.Messages.Any(m => m.CacheBreakpoint && m.CacheLifetime == LlmCacheLifetime.OneHour)) { return true; }
-    var placed = SegmentBreakpoints(request);
-    var index = 0;
-    while (index < placed.Count) {
-      if (placed[index] && request.SystemSegments[index].CacheLifetime == LlmCacheLifetime.OneHour) { return true; }
-      index = index + 1;
-    }
-    return false;
+    var marks = MarksOf(request);
+    return marks.Tools.Contains("1h") || marks.System.Contains("1h") || marks.Messages.Contains("1h");
   }
 
   /// ⛔ WHETHER A PAUSED TURN IS CONTINUED: never past the continuations the Llm kit allows this call
@@ -130,7 +122,7 @@ public class AnthropicClient : ILlmClient {
   /// own tool's call or result, a thinking block — keeps that JSON whole (`ProviderJson`): it goes back exactly so. Null
   /// for a kind this client does not know.
   LlmContentBlock? BlockOf(string raw) {
-    var block = JsonSerializer.Deserialize<AnthropicBlock>(raw);
+    var block = JsonSerializer.Deserialize<AnthropicClient.Block>(raw);
     if (block.Type == "text") {
       var text = new LlmContentBlock { Kind = LlmBlockKind.Text, Text = block.Text ?? "" };
       if (block.Citations != null) { string cites = block.Citations!; text.CitationsJson = cites; }
@@ -202,7 +194,7 @@ public class AnthropicClient : ILlmClient {
       // already reported taken off what each may still make.
       foreach (var frame in Http.StreamEvents(BaseUrl + "/v1/messages", Body(request, true, content, searches, fetches),
                                               "application/json", Headers(true))) {
-        var e = JsonSerializer.Deserialize<AnthropicStreamEvent>(frame);
+        var e = JsonSerializer.Deserialize<StreamEvent>(frame);
 
         if (e.Type == "message_start") {
           var start = e.Message == null ? null : e.Message.Usage;
@@ -236,7 +228,7 @@ public class AnthropicClient : ILlmClient {
             signature = opened.Signature ?? "";
           } else if (open != "") {
             // A block that arrives whole — what a server tool found, a redacted thinking block: kept as it came.
-            var raw = JsonSerializer.Deserialize<AnthropicRawStreamEvent>(frame);
+            var raw = JsonSerializer.Deserialize<RawStreamEvent>(frame);
             if (raw.ContentBlock != null) { string block = raw.ContentBlock!; whole = block; }
           }
         } else if (e.Type == "content_block_delta") {
@@ -361,13 +353,17 @@ public class AnthropicClient : ILlmClient {
   /// `soFar` is what the model has said of a turn it paused (`pause_turn`): sent back as the assistant's turn, so it goes
   /// on from there. Empty for a new turn.
   Json Body(LlmRequest request, bool streaming, List<LlmContentBlock> soFar, int searches = 0, int fetches = 0) {
+    // Where the cache marks go (`MarksOf`), checked before anything is sent (`RequireMarksAsAnthropicTakesThem`).
+    var marks = MarksOf(request);
+    RequireMarksAsAnthropicTakesThem(marks);
     List<Json> messages = [];
-    foreach (var m in request.Messages) { messages.Add(Message(m)); }
-    if (soFar.Count > 0) { messages.Add(Message(new LlmMessage { Role = "assistant", Content = soFar })); }
+    var at = 0;
+    foreach (var m in request.Messages) { messages.Add(Message(m, marks.Messages[at])); at = at + 1; }
+    if (soFar.Count > 0) { messages.Add(Message(new LlmMessage { Role = "assistant", Content = soFar }, "")); }
 
-    var body = new AnthropicMessageRequest {
+    var body = new MessageRequest {
       Model = request.Model,
-      System = SystemContent(request),
+      System = SystemContent(request, marks),
       Messages = messages,
       MaxTokens = request.MaxTokens ?? MaxTokens,
       Stream = streaming,
@@ -377,13 +373,11 @@ public class AnthropicClient : ILlmClient {
       List<Json> declared = [];
       var index = 0;
       foreach (var t in request.Tools) {
-        // The cache breakpoint goes on the LAST tool, which is what caches the whole block of them.
-        var cacheThis = request.CacheTools && index == request.Tools.Count - 1;
         // The schema arrives as JSON TEXT the app did not author, so it is nested as a document rather than quoted.
         Json schema = t.InputSchemaJson;
-        if (cacheThis) {
+        if (marks.Tools[index] != "") {
           declared.Add(Document(new { name = t.Name, description = t.Description, input_schema = schema,
-                             cache_control = CacheControl(request.CacheToolsLifetime) }));
+                             cache_control = CacheControl(marks.Tools[index]) }));
         } else {
           declared.Add(Document(new { name = t.Name, description = t.Description, input_schema = schema }));
         }
@@ -408,6 +402,9 @@ public class AnthropicClient : ILlmClient {
       if (request.ToolChoice == LlmToolChoice.Any) { body.ToolChoice = new { type = "any" }; }
       else if (request.ToolChoice == LlmToolChoice.None) { body.ToolChoice = new { type = "none" }; }
       else if (request.ToolChoice == LlmToolChoice.Named) { body.ToolChoice = new { type = "tool", name = request.ToolChoiceName ?? "" }; }
+    } else if (request.ServerTools.Count > 0 && request.ToolChoice == LlmToolChoice.None) {
+      // Only the provider's own tools, declared so a call the model began can run, and none to begin: words only.
+      body.ToolChoice = new { type = "none" };
     }
 
     // A document of a schema: the answer still arrives as one text block, whose text is the JSON. And the effort, when
@@ -432,14 +429,26 @@ public class AnthropicClient : ILlmClient {
   }
 
   /// One of the provider's own tools, as Anthropic declares it — the version with dynamic filtering on the models that
-  /// have it, the first one on the models that do not (`AcceptsSampling`'s list of older models). `max_uses` always: the
-  /// uses left of what the reservation was made for (`usesLeft` — all of them on a new turn).
+  /// have it, the first one on the models that do not (`AcceptsSampling`'s list of older models) and on Google Cloud (an
+  /// id with `@`), which offers only that one. `max_uses` always: the uses left of what the reservation was made for
+  /// (`usesLeft` — all of them on a new turn). A web fetch always with `max_content_tokens`: the bound each use is reserved
+  /// at (`LlmServerTool.MaxContentTokens`, written by the Llm kit on the copy it hands over), so a page is cut there.
   Json ServerTool(LlmServerTool tool, string model, int usesLeft) {
     var search = tool.Kind == LlmServerToolKind.WebSearch;
-    var older = AcceptsSampling(model);
+    var older = AcceptsSampling(model) || model.Contains("@");
     var type = search ? (older ? "web_search_20250305" : "web_search_20260209") : (older ? "web_fetch_20250910" : "web_fetch_20260209");
     var name = search ? "web_search" : "web_fetch";
     var most = usesLeft < tool.MaxUses ? usesLeft : tool.MaxUses;
+    if (!search) {
+      var bound = tool.MaxContentTokens > 0 ? tool.MaxContentTokens : 5000;
+      if (tool.AllowedDomains.Count > 0) {
+        return Document(new { type = type, name = name, max_uses = most, max_content_tokens = bound, allowed_domains = tool.AllowedDomains });
+      }
+      if (tool.BlockedDomains.Count > 0) {
+        return Document(new { type = type, name = name, max_uses = most, max_content_tokens = bound, blocked_domains = tool.BlockedDomains });
+      }
+      return Document(new { type = type, name = name, max_uses = most, max_content_tokens = bound });
+    }
     if (tool.AllowedDomains.Count > 0) {
       return Document(new { type = type, name = name, max_uses = most, allowed_domains = tool.AllowedDomains });
     }
@@ -469,6 +478,62 @@ public class AnthropicClient : ILlmClient {
   public bool Thinks(string model) {
     var family = ModelFamily(model);
     return family != "opus-4-5" && !TakesNoEffort(family);
+  }
+
+  /// ⭐ THE PROVIDER'S OWN TOOLS A MODEL RUNS (`LlmModel.ServerTools()`), from the supported models of Anthropic's web
+  /// search and web fetch tools, by the model's family (`ModelFamily`), so a dated snapshot answers as its family:
+  /// `claude-haiku-4-5-20251001` is Haiku 4.5. Both run on every Claude 5 model (Fable, Mythos, Opus, Sonnet, Haiku), on
+  /// Mythos Preview, and on Opus 4.8, 4.7, 4.6 and 4.5, Sonnet 4.6 and 4.5 and Haiku 4.5. ⛔ THE MODELS WITH THEM ARE THE
+  /// LIST: a model not on it (Opus 4.1, Opus 4, Sonnet 4, Claude 3, or one newer than the list) runs none, until the list
+  /// names it. By the id's platform too: an Amazon Bedrock id (`anthropic.claude-…-v1:0`) runs none, as Bedrock offers
+  /// neither; a Google Cloud id (`claude-…@20251101`) runs web search alone, as web fetch is not offered there. A request
+  /// offering a kind the list leaves out is never sent to the model (`ILlmClient.ServerToolsOf`).
+  public List<LlmServerToolKind> ServerToolsOf(string model) {
+    var name = model.ToLower();
+    if (name.Contains("anthropic.") || name.Contains(":")) { return []; }
+    List<string> runs = ["fable-5", "fable-5-1", "fable-5-2", "mythos-5", "mythos-5-1", "mythos-5-2", "mythos-preview",
+                         "opus-5-5", "opus-5", "sonnet-5-5", "sonnet-5", "haiku-5-5", "opus-4-8", "opus-4-7", "opus-4-6",
+                         "sonnet-4-6", "opus-4-5", "sonnet-4-5", "haiku-4-5"];
+    if (!runs.Contains(ModelFamily(model))) { return []; }
+    if (name.Contains("@")) { return [LlmServerToolKind.WebSearch]; }
+    return [LlmServerToolKind.WebSearch, LlmServerToolKind.WebFetch];
+  }
+
+  /// ⭐ THE FILES A MODEL READS (`ILlmClient.FilesOf`), from Anthropic's vision and PDF support pages by the model's family:
+  /// a picture and a PDF on every Claude model since Claude 3.5; a picture alone on Claude 3 (Opus, Sonnet, Haiku), which
+  /// reads no PDF. On every platform: Amazon Bedrock and Google Cloud take both as Anthropic does. A request carrying a
+  /// kind the list leaves out is never sent to the model.
+  public List<LlmBlockKind> FilesOf(string model) {
+    var family = ModelFamily(model);
+    if (family == "3-opus" || family == "3-sonnet" || family == "3-haiku") { return [LlmBlockKind.Image]; }
+    return [LlmBlockKind.Image, LlmBlockKind.Document];
+  }
+
+  /// ⭐ A MODEL'S INPUT WINDOW (`ILlmClient.InputWindowOf`), in tokens, by the model's family — Anthropic's own figures,
+  /// read 2026-12-01:
+  ///   - 1,000,000 — the models overview's "All models" table (platform.claude.com/docs/en/about-claude/models/overview,
+  ///     "Claude Opus 5.5 | 1M tokens | 128K tokens", and so for each) and the context-windows page
+  ///     (platform.claude.com/docs/en/build-with-claude/context-windows: "For every model with a 1M-token context window,
+  ///     1M is the default: you don't need a beta header"): Fable 5.2, 5.1 and 5; Mythos 5.2, 5.1, 5 and Mythos Preview;
+  ///     Opus 5.5, 5, 4.8, 4.7 and 4.6; Sonnet 5.5, 5 and 4.6; Haiku 5.5.
+  ///   - 200,000 — the same table ("Claude Opus 4.5 | 200K tokens | 64K tokens", and so for each): Opus 4.5, 4.1 and 4;
+  ///     Sonnet 4.5 and 4; Haiku 4.5.
+  /// Anthropic's context window holds the prompt and the answer together, so no prompt is larger than it: it is the
+  /// window a prompt is judged against. 0 — nothing said — for every Claude 3 model (no page gives each its own figure)
+  /// and any model not listed, and for an id in a cloud platform's form (Amazon Bedrock `anthropic.claude-…`, Google
+  /// Cloud `…@date`): those figures are the platform's to publish, not Anthropic's.
+  public int InputWindowOf(string model) {
+    var name = model.Trim().ToLower();
+    if (!name.StartsWith("claude-") || name.Contains("@") || name.Contains(":")) { return 0; }
+    var family = ModelFamily(model);
+    List<string> million = ["fable-5-2", "fable-5-1", "fable-5", "mythos-5-2", "mythos-5-1", "mythos-5", "mythos-preview",
+                            "opus-5-5", "opus-5", "opus-4-8", "opus-4-7", "opus-4-6", "sonnet-5-5", "sonnet-5", "sonnet-4-6",
+                            "haiku-5-5"];
+    List<string> twoHundredThousand = ["opus-4-5", "opus-4-1", "opus-4", "opus-4-0", "sonnet-4-5", "sonnet-4", "sonnet-4-0",
+                                       "haiku-4-5"];
+    if (million.Contains(family)) { return 1000000; }
+    if (twoHundredThousand.Contains(family)) { return 200000; }
+    return 0;
   }
 
   /// The families that take no effort: Sonnet 4.5, Haiku 4.5, and everything before them.
@@ -508,20 +573,12 @@ public class AnthropicClient : ILlmClient {
     return "max";
   }
 
-  /// One message, as Anthropic takes it. A message marked for the cache (`CacheBreakpoint`) carries the breakpoint on its
-  /// last block Anthropic caches — text, an image, a document, a tool call or a tool's answer (a round of tool results
-  /// is what an agent's loop marks) — never on a block the provider made (thinking cannot be marked).
-  Json Message(LlmMessage message) {
+  /// One message, as Anthropic takes it. A message `MarksOf` marks (`mark`: "1h", "5m", or "" for none) carries it on
+  /// its last block Anthropic caches (`MarkableBlock`) — text, an image, a document, a tool call or a tool's answer — never
+  /// on a block the provider made (thinking cannot be marked).
+  Json Message(LlmMessage message, string mark) {
     List<Json> content = [];
-    var markAt = -1;
-    if (message.CacheBreakpoint) {
-      var at = 0;
-      foreach (var b in message.Content) {
-        if (b.Kind == LlmBlockKind.Text || b.Kind == LlmBlockKind.Image || b.Kind == LlmBlockKind.Document
-            || b.Kind == LlmBlockKind.ToolUse || b.Kind == LlmBlockKind.ToolResult) { markAt = at; }
-        at = at + 1;
-      }
-    }
+    var markAt = mark == "" ? -1 : MarkableBlock(message);
     var index = 0;
     foreach (var b in message.Content) {
       var last = index == markAt;
@@ -529,7 +586,7 @@ public class AnthropicClient : ILlmClient {
         // A text that cites its sources goes back with them — only in the model's own turn, and only as citations.
         Json cites = Checked(message, b, b.CitationsJson!);
         if (last) {
-          content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites, cache_control = CacheControl(message.CacheLifetime) }));
+          content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites, cache_control = CacheControl(mark) }));
         } else {
           content.Add(Document(new { type = "text", text = b.Text ?? "", citations = cites }));
         }
@@ -542,36 +599,36 @@ public class AnthropicClient : ILlmClient {
         content.Add(ProvidersOwn(message, b));
       } else if (b.Kind == LlmBlockKind.Text) {
         if (last) {
-          content.Add(Document(new { type = "text", text = b.Text ?? "", cache_control = CacheControl(message.CacheLifetime) }));
+          content.Add(Document(new { type = "text", text = b.Text ?? "", cache_control = CacheControl(mark) }));
         } else {
           content.Add(Document(new { type = "text", text = b.Text ?? "" }));
         }
       } else if (b.Kind == LlmBlockKind.Image) {
         var source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" };
-        if (last) { content.Add(Document(new { type = "image", source = source, cache_control = CacheControl(message.CacheLifetime) })); }
+        if (last) { content.Add(Document(new { type = "image", source = source, cache_control = CacheControl(mark) })); }
         else { content.Add(Document(new { type = "image", source = source })); }
       } else if (b.Kind == LlmBlockKind.Document) {
         var source = new { type = "base64", media_type = b.MediaType ?? "", data = b.DataBase64 ?? "" };
-        if (last) { content.Add(Document(new { type = "document", source = source, cache_control = CacheControl(message.CacheLifetime) })); }
+        if (last) { content.Add(Document(new { type = "document", source = source, cache_control = CacheControl(mark) })); }
         else { content.Add(Document(new { type = "document", source = source })); }
       } else if (b.Kind == LlmBlockKind.ToolUse) {
         Json arguments = b.InputJson ?? "{}";
         if (last) {
           content.Add(Document(new { type = "tool_use", id = b.ToolUseId ?? "", name = b.ToolName ?? "", input = arguments,
-                            cache_control = CacheControl(message.CacheLifetime) }));
+                            cache_control = CacheControl(mark) }));
         } else {
           content.Add(Document(new { type = "tool_use", id = b.ToolUseId ?? "", name = b.ToolName ?? "", input = arguments }));
         }
       } else if (b.Kind == LlmBlockKind.ToolResult) {
         if (b.IsError && last) {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "",
-                            is_error = true, cache_control = CacheControl(message.CacheLifetime) }));
+                            is_error = true, cache_control = CacheControl(mark) }));
         } else if (b.IsError) {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "",
                             content = b.ResultJson ?? "", is_error = true }));
         } else if (last) {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "",
-                            cache_control = CacheControl(message.CacheLifetime) }));
+                            cache_control = CacheControl(mark) }));
         } else {
           content.Add(Document(new { type = "tool_result", tool_use_id = b.ToolUseId ?? "", content = b.ResultJson ?? "" }));
         }
@@ -584,7 +641,7 @@ public class AnthropicClient : ILlmClient {
   /// ⛔ A BLOCK ANTHROPIC MADE, CHECKED BEFORE IT GOES BACK — the text the caller holds is never sent as it is. It must be
   /// in the model's own turn, of a type Anthropic makes for the block's kind (`ProviderBlockTypes`): its own tool's call
   /// (one of its tools'), that tool's result, the model's thinking. What goes out is rebuilt from what was read
-  /// (`AnthropicSentBlock`), so a key the provider would read and this check did not — another spelling of `type`, a
+  /// (`SentBlock`), so a key the provider would read and this check did not — another spelling of `type`, a
   /// second `type` — is never sent; and what is nested in it (a result's content, a call's input) is sent as the platform
   /// writes it, after `Checked` has refused any source in it that is not text or base64 data, which Anthropic would
   /// fetch from wherever it points. The values Anthropic checks (a signature, encrypted content) are kept exactly.
@@ -593,13 +650,39 @@ public class AnthropicClient : ILlmClient {
   /// one Anthropic made — guarded by tests/anthropic.test.osy `a_provider_block_the_app_made_is_refused_before_anything_is_sent`.
   Json ProvidersOwn(LlmMessage message, LlmContentBlock b) {
     Json canonical = Checked(message, b, b.ProviderJson!);
-    var read = JsonSerializer.Deserialize<AnthropicSentBlock>(canonical);
+    var read = JsonSerializer.Deserialize<SentBlock>(canonical);
     if (!ProviderBlockTypes(b.Kind).Contains(read.Type)) {
       throw new ArgumentException($"A {b.Kind} block cannot go back to Anthropic as `{read.Type}`: send back the blocks of "
         + "the answer itself (`response.Content`). Nothing was sent.");
     }
     if (read.Type == "server_tool_use" && !ProviderToolNames().Contains(read.Name ?? "")) {
       throw new ArgumentException($"`{read.Name}` is not one of Anthropic's own tools this client sends back. Nothing was sent.");
+    }
+    // ⛔ The Llm kit judged a waiting call by its `ToolName` — the tool the request must offer for it — so it goes out
+    // under that name or not at all: a block whose own JSON names another tool would have Anthropic run one the request
+    // never offered.
+    if (read.Type == "server_tool_use" && (read.Name ?? "") != (b.ToolName ?? "")) {
+      throw new ArgumentException($"A provider tool call named `{b.ToolName}` carries Anthropic's block for `{read.Name}`: send back "
+        + "the blocks of the answer itself (`response.Content`). Nothing was sent.");
+    }
+    // ⛔ …and under the id the kit judged it by. The Llm kit decides which calls already ran by `ToolUseId` (a call with a
+    // result of the same id after it is not waiting); a block whose own JSON carries another id would reach Anthropic as a call
+    // that has not run — a waiting web fetch the kit took for a search that had run, never judged by the floor or the
+    // organization's lock. The same for a result: it answers the call the kit read it as answering, or it is not sent.
+    if (read.Type == "server_tool_use" && (read.Id ?? "") != (b.ToolUseId ?? "")) {
+      throw new ArgumentException($"A provider tool call with id `{b.ToolUseId}` carries Anthropic's block for `{read.Id}`: send back "
+        + "the blocks of the answer itself (`response.Content`). Nothing was sent.");
+    }
+    if (b.Kind == LlmBlockKind.ServerToolResult && (read.ToolUseId ?? "") != (b.ToolUseId ?? "")) {
+      throw new ArgumentException($"A provider tool result for `{b.ToolUseId}` carries Anthropic's block for `{read.ToolUseId}`: send "
+        + "back the blocks of the answer itself (`response.Content`). Nothing was sent.");
+    }
+    // ⛔ …and as the tool's result the kit read it as (`ToolName`, the result's type): the Llm kit counts a result for a
+    // call only as that call's own tool's result (`web_fetch` → `web_fetch_tool_result`), so a block typed for another
+    // tool would answer a call the kit judged as still waiting. A result that names no tool answers no call there.
+    if (b.Kind == LlmBlockKind.ServerToolResult && (b.ToolName ?? "") != "" && read.Type != (b.ToolName ?? "")) {
+      throw new ArgumentException($"A provider tool result read as `{b.ToolName}` carries Anthropic's `{read.Type}`: send back the "
+        + "blocks of the answer itself (`response.Content`). Nothing was sent.");
     }
     return JsonSerializer.Serialize(read,
       new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });
@@ -643,108 +726,213 @@ public class AnthropicClient : ILlmClient {
     return checkedJson;
   }
 
-  /// The system prompt. `SystemSegments` wins when it is set — that is the seam's rule. See `SystemBlocks` for where its
-  /// cache breakpoints go.
+  /// The system prompt. `SystemSegments` wins when it is set — that is the seam's rule. Each block carries the cache mark
+  /// `MarksOf` places on it.
   /// ⚑ ALWAYS THE BLOCK-ARRAY FORM, even for a plain prompt. Anthropic accepts `system` either as a string or as an
   /// array of text blocks, and using one shape for both means the key has ONE type — where two would need the request
   /// body branched again, on an axis that changes nothing about the call.
-  List<Json> SystemContent(LlmRequest request) {
-    List<Json> blocks = SystemBlocks(request);
-    if (request.OutputSchemaJson != null && !NativeStructuredOutput) {
-      blocks.Add(Document(new { type = "text", text = "Answer with one JSON document of this schema, and nothing else — no words "
-        + "before or after it, no code fence:\n" + request.OutputSchemaJson! }));
-    }
-    return blocks;
-  }
-
-  /// ⭐ THE SYSTEM PROMPT'S CACHE BREAKPOINTS. A segment that asks for one (`LlmSystemSegment.CacheBreakpoint`) carries it,
-  /// whatever its length. The end of each CACHEABLE stability tier (`AgentLevel`, `EntityLevel`) carries one when what it
-  /// covers is long enough for this model to cache, and a slot of the four is left once the request's own are counted.
-  /// Each lasts its segment's `CacheLifetime`.
-  ///
-  /// ⚑ WHAT IT COVERS IS THE WHOLE PREFIX: the tools first, then the system prompt up to this segment — a short system
-  /// prompt after a long list of tools is cached with them. Counted at four characters a token (the Llm kit's own
-  /// estimate), against the model's own minimum (`MinimumCacheable`). Anthropic accepts a breakpoint over less, and
-  /// caches nothing there: so a tier's end is left unmarked below it, and a segment's own breakpoint is sent as asked —
-  /// the count here is an estimate, Anthropic's is the one that decides.
-  List<Json> SystemBlocks(LlmRequest request) {
+  List<Json> SystemContent(LlmRequest request, Marks marks) {
     List<Json> blocks = [];
-    if (request.SystemSegments.Count == 0) {
-      if (request.SystemPrompt != null) { blocks.Add(Document(new { type = "text", text = request.SystemPrompt })); }
-      return blocks;
-    }
-    var placed = SegmentBreakpoints(request);
     var index = 0;
-    foreach (var segment in request.SystemSegments) {
-      if (placed[index]) {
-        blocks.Add(Document(new { type = "text", text = segment.Content, cache_control = CacheControl(segment.CacheLifetime) }));
+    foreach (var text in SystemTexts(request)) {
+      if (marks.System[index] != "") {
+        blocks.Add(Document(new { type = "text", text = text, cache_control = CacheControl(marks.System[index]) }));
       } else {
-        blocks.Add(Document(new { type = "text", text = segment.Content }));
+        blocks.Add(Document(new { type = "text", text = text }));
       }
       index = index + 1;
     }
     return blocks;
   }
 
-  /// ⭐ WHICH SYSTEM SEGMENTS GO OUT WITH A BREAKPOINT, one flag a segment — the one place that decides it, so what
-  /// `SystemBlocks` sends and what `SendsAnHour` prices are the same. A segment that asks for one always does. The end of
-  /// a cacheable tier does when what it covers reaches the model's minimum, a slot is left, and its lifetime keeps the
-  /// request's order: ⛔ never an hour's after a five minutes' already placed (after the tools or on a segment), never a
-  /// five minutes' before one the request asks for that lasts an hour. The Llm kit refuses a request whose OWN
-  /// breakpoints are out of order (`CacheOrderProblem`), so with the tier ends placed only where the order holds, no
-  /// request goes out with its lifetimes in an order Anthropic refuses.
-  List<bool> SegmentBreakpoints(LlmRequest request) {
-    List<bool> placed = [];
-    // The four slots, less the ones the request asks for itself: what the ends of tiers may take.
-    var asked = (request.CacheTools && request.Tools.Count > 0 ? 1 : 0)
-      + request.SystemSegments.Count(s => s.CacheBreakpoint) + request.Messages.Count(m => m.CacheBreakpoint);
-    var left = 4 - asked;
-    var minimum = MinimumCacheable(request.Model);
-    var covered = ToolsLength(request);
-    var fiveMinutesBefore = request.CacheTools && request.Tools.Count > 0
-      && request.CacheToolsLifetime == LlmCacheLifetime.FiveMinutes;
+  /// The system prompt's blocks as they are sent: each segment (or the plain prompt), then — when the schema goes into the
+  /// prompt rather than to Anthropic's own check (`NativeStructuredOutput` off) — the schema's instruction.
+  List<string> SystemTexts(LlmRequest request) {
+    List<string> texts = [];
+    if (request.SystemSegments.Count > 0) {
+      foreach (var segment in request.SystemSegments) { texts.Add(segment.Content); }
+    } else if (request.SystemPrompt != null) {
+      texts.Add(request.SystemPrompt!);
+    }
+    if (request.OutputSchemaJson != null && !NativeStructuredOutput) {
+      texts.Add("Answer with one JSON document of this schema, and nothing else — no words before or after it, no code fence:\n"
+        + request.OutputSchemaJson!);
+    }
+    return texts;
+  }
+
+  /// How long each system block is reused, as `SystemTexts` sends them: each segment's level, the plain prompt `Shared`,
+  /// and the schema's instruction the level of the block before it when that block holds words (else `Turn`, never marked).
+  List<LlmCacheStability> SystemLevels(LlmRequest request) {
+    List<LlmCacheStability> levels = [];
+    List<string> texts = [];
+    if (request.SystemSegments.Count > 0) {
+      foreach (var segment in request.SystemSegments) { levels.Add(segment.Stability); texts.Add(segment.Content); }
+    } else if (request.SystemPrompt != null) {
+      levels.Add(LlmCacheStability.Shared);
+      texts.Add(request.SystemPrompt!);
+    }
+    if (request.OutputSchemaJson != null && !NativeStructuredOutput) {
+      var last = levels.Count - 1;
+      levels.Add(last >= 0 && texts[last] != "" ? levels[last] : LlmCacheStability.Turn);
+    }
+    return levels;
+  }
+
+  /// The last block of a message Anthropic caches — text, an image, a document, a tool call or a tool's answer — or -1
+  /// when it has none (a turn of thinking alone).
+  int MarkableBlock(LlmMessage message) {
+    var markAt = -1;
+    var at = 0;
+    foreach (var b in message.Content) {
+      if (b.Kind == LlmBlockKind.Text || b.Kind == LlmBlockKind.Image || b.Kind == LlmBlockKind.Document
+          || b.Kind == LlmBlockKind.ToolUse || b.Kind == LlmBlockKind.ToolResult) { markAt = at; }
+      at = at + 1;
+    }
+    return markAt;
+  }
+
+  /// ⭐ WHERE THE CACHE MARKS GO, from how long each piece is reused (`LlmCacheStability`) — the app places none. The pieces
+  /// are walked in the order Anthropic reads them (tools, system, messages), and three rules place marks, each on the last
+  /// block of its place Anthropic caches (never on thinking or a provider's own block):
+  ///   1. the end of each cacheable run — the last `Shared` place and the last `Session` place — lasts an hour;
+  ///   2. where the prompt's head (tools and system) meets the messages inside one cacheable run, an hour too, so a new
+  ///      session on the same entity reads everything before its own conversation;
+  ///   3. when the request offers tools and lets the model call one (another round follows), five minutes on the last
+  ///      place of all — unless a mark is already there.
+  ///
+  /// ⛔ NEVER MORE THAN FOUR, AND EVERY HOUR BEFORE THE FIVE MINUTES, BY CONSTRUCTION: two run ends, one meeting, one
+  /// round; the round's is the only five minutes and the last place of all. `RequireMarksAsAnthropicTakesThem` checks it
+  /// again before anything is sent. A mark over fewer tokens than the model caches (`MinimumCacheable`) is accepted by
+  /// Anthropic and caches nothing, so nothing here counts tokens.
+  Marks MarksOf(LlmRequest request) {
+    var marks = new Marks();
+    List<Place> places = [];
     var index = 0;
-    foreach (var segment in request.SystemSegments) {
-      covered = covered + segment.Content.Length;
-      var lastInTier = index == request.SystemSegments.Count - 1
-        || request.SystemSegments[index + 1].Stability != segment.Stability;
-      var tierEnd = !segment.CacheBreakpoint && lastInTier && segment.Stability != LlmCacheStability.TurnLevel
-        && covered / 4 >= minimum && left > 0 && KeepsTheOrder(request, index, segment.CacheLifetime, fiveMinutesBefore);
-      if (tierEnd) { left = left - 1; }
-      var marked = segment.CacheBreakpoint || tierEnd;
-      if (marked && segment.CacheLifetime == LlmCacheLifetime.FiveMinutes) { fiveMinutesBefore = true; }
-      placed.Add(marked);
+    foreach (var t in request.Tools) {
+      places.Add(new Place { Section = 0, Index = index, Level = request.ToolsStability, Markable = true });
+      marks.Tools.Add("");
       index = index + 1;
     }
-    return placed;
-  }
-
-  /// Whether a tier's end lasting `lifetime`, at system segment `index`, keeps every breakpoint that lasts an hour before
-  /// every one that lasts five minutes.
-  bool KeepsTheOrder(LlmRequest request, int index, LlmCacheLifetime lifetime, bool fiveMinutesBefore) {
-    if (lifetime == LlmCacheLifetime.OneHour) { return !fiveMinutesBefore; }
-    var later = index + 1;
-    while (later < request.SystemSegments.Count) {
-      var s = request.SystemSegments[later];
-      if (s.CacheBreakpoint && s.CacheLifetime == LlmCacheLifetime.OneHour) { return false; }
-      later = later + 1;
+    // The provider's own tools are part of the tools' run, after the app's, and carry no mark of their own.
+    foreach (var tool in request.ServerTools) {
+      places.Add(new Place { Section = 0, Index = -1, Level = request.ToolsStability, Markable = false });
     }
-    return !request.Messages.Any(m => m.CacheBreakpoint && m.CacheLifetime == LlmCacheLifetime.OneHour);
+    var texts = SystemTexts(request);
+    var levels = SystemLevels(request);
+    index = 0;
+    foreach (var level in levels) {
+      places.Add(new Place { Section = 1, Index = index, Level = level, Markable = texts[index] != "" });
+      marks.System.Add("");
+      index = index + 1;
+    }
+    index = 0;
+    foreach (var m in request.Messages) {
+      places.Add(new Place { Section = 2, Index = index, Level = m.Stability, Markable = MarkableBlock(m) >= 0 });
+      marks.Messages.Add("");
+      index = index + 1;
+    }
+
+    // 1. The end of each cacheable run.
+    foreach (var level in [LlmCacheStability.Shared, LlmCacheStability.Session]) {
+      var end = LastMarkable(places, places.Count - 1, level);
+      if (end >= 0) { Mark(marks, places[end], "1h"); }
+    }
+    // 2. Where the head meets the messages inside one cacheable run.
+    var firstMessage = -1;
+    var look = places.Count - 1;
+    while (look >= 0) { if (places[look].Section == 2) { firstMessage = look; } look = look - 1; }
+    if (firstMessage > 0) {
+      var head = places[firstMessage - 1];
+      var level = places[firstMessage].Level;
+      if (head.Level == level && level != LlmCacheStability.Turn) {
+        var boundary = LastMarkable(places, firstMessage - 1, level);
+        if (boundary >= 0) { Mark(marks, places[boundary], "1h"); }
+      }
+    }
+    // 3. The round.
+    if ((request.Tools.Count > 0 || request.ServerTools.Count > 0) && request.ToolChoice != LlmToolChoice.None) {
+      var last = -1;
+      var walk = 0;
+      while (walk < places.Count) { if (places[walk].Markable) { last = walk; } walk = walk + 1; }
+      if (last >= 0 && MarkOn(marks, places[last]) == "") { Mark(marks, places[last], "5m"); }
+    }
+    return marks;
   }
 
-  /// The characters of the tools as they go out ahead of the system prompt: the app's (name, description, schema) and the
-  /// provider's own (a few words each).
-  int ToolsLength(LlmRequest request) {
-    var length = 0;
-    foreach (var t in request.Tools) { length = length + t.Name.Length + t.Description.Length + t.InputSchemaJson.Length; }
-    return length + request.ServerTools.Count * 60;
+  /// The last markable place at or before `from` whose level is `level`; -1 when there is none.
+  int LastMarkable(List<Place> places, int from, LlmCacheStability level) {
+    var at = from;
+    while (at >= 0) {
+      if (places[at].Markable && places[at].Level == level) { return at; }
+      at = at - 1;
+    }
+    return -1;
+  }
+
+  void Mark(Marks marks, Place place, string mark) {
+    if (place.Section == 0) { marks.Tools[place.Index] = mark; }
+    else if (place.Section == 1) { marks.System[place.Index] = mark; }
+    else { marks.Messages[place.Index] = mark; }
+  }
+
+  string MarkOn(Marks marks, Place place) {
+    if (place.Section == 0) { return marks.Tools[place.Index]; }
+    if (place.Section == 1) { return marks.System[place.Index]; }
+    return marks.Messages[place.Index];
+  }
+
+  /// ⛔ DEFENSIVE, AND IT SHOULD NEVER FIRE: what `MarksOf` places holds by construction. At most four marks, and in the
+  /// order Anthropic reads them every one that lasts an hour before every one that lasts five minutes — Anthropic refuses
+  /// a request that breaks either. Refused before anything is sent.
+  void RequireMarksAsAnthropicTakesThem(Marks marks) {
+    List<string> all = [];
+    foreach (var m in marks.Tools) { if (m != "") { all.Add(m); } }
+    foreach (var m in marks.System) { if (m != "") { all.Add(m); } }
+    foreach (var m in marks.Messages) { if (m != "") { all.Add(m); } }
+    if (all.Count > 4) {
+      throw new ArgumentException($"The request would carry {all.Count} cache marks, and Anthropic takes at most 4. Nothing was sent.");
+    }
+    var fiveMinutes = false;
+    foreach (var m in all) {
+      if (m == "5m") { fiveMinutes = true; }
+      else if (fiveMinutes) {
+        throw new ArgumentException("The request would carry a cache mark that lasts an hour after one that lasts five minutes, "
+          + "which Anthropic refuses. Nothing was sent.");
+      }
+    }
+  }
+
+  /// ⭐ HOW ANTHROPIC CACHES A MODEL (`LlmModel.Caching()`): explicit marks this client places from each piece's level,
+  /// five minutes at 1.25 times `Input` (a round of tools) and an hour at twice it (`Shared` and `Session` content); the
+  /// model's minimum (`MinimumCacheable`); and a read at its own factor (`ReadFactor`). By the model's family, so a dated
+  /// snapshot or a platform's id answers as its family.
+  public LlmCaching CachingOf(string model) {
+    return new LlmCaching {
+      Kind = LlmCacheKind.Explicit,
+      Lifetimes = [ new LlmCacheTerm { Minutes = 5, WriteFactor = 1.25m },
+                    new LlmCacheTerm { Minutes = 60, WriteFactor = 2 } ],
+      MinimumTokens = MinimumCacheable(model),
+      ReadFactor = ReadFactor(model),
+    };
+  }
+
+  /// A cache read's price as a factor of `Input`, from Anthropic's prompt-caching economics: 0.025 on Fable 5.1 and 5.2 and
+  /// Mythos 5.1 and 5.2, 0.05 on Opus 5.5 and Sonnet 5.5, 0.1 on every other model.
+  decimal ReadFactor(string model) {
+    var family = ModelFamily(model);
+    List<string> quarterTenth = ["fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"];
+    List<string> half = ["opus-5-5", "sonnet-5-5"];
+    if (quarterTenth.Contains(family)) { return 0.025m; }
+    if (half.Contains(family)) { return 0.05m; }
+    return 0.1m;
   }
 
   /// ⭐ THE SHORTEST PREFIX ANTHROPIC CACHES on a model, in tokens — from Anthropic's prompt-caching table, by the model's
-  /// family (`ModelFamily`): `claude-opus-4-20250514` is Opus 4 (1024), never Opus 4.5 or Opus 5. A breakpoint over less
-  /// is accepted and caches nothing. Fable 5.x and Mythos 5.x are 512 at every point release. A model not on the table
-  /// (one older than it, or one newer): 512, the newest models' minimum — a breakpoint placed below a model's minimum
-  /// costs only its slot.
+  /// family (`ModelFamily`): `claude-opus-4-20250514` is Opus 4 (1024), never Opus 4.5 or Opus 5. A mark over less is
+  /// accepted and caches nothing, so it gates no placement: it is what `LlmModel.Caching().MinimumTokens` reports. Fable 5.x
+  /// and Mythos 5.x are 512 at every point release. A model not on the table (one older than it, or one newer): 512, the
+  /// newest models' minimum.
   int MinimumCacheable(string model) {
     var family = ModelFamily(model);
     if (family.StartsWith("fable-5") || family.StartsWith("mythos-5")) { return 512; }
@@ -779,10 +967,10 @@ public class AnthropicClient : ILlmClient {
     return string.Join("-", kept);
   }
 
-  /// A breakpoint as Anthropic takes it: `{"type":"ephemeral"}` for its default of five minutes, with `"ttl":"1h"` for an
-  /// hour.
-  Json CacheControl(LlmCacheLifetime lifetime) {
-    if (lifetime == LlmCacheLifetime.OneHour) { return Document(new { type = "ephemeral", ttl = "1h" }); }
+  /// A mark as Anthropic takes it: `{"type":"ephemeral","ttl":"1h"}` for an hour, `{"type":"ephemeral"}` for its default
+  /// of five minutes.
+  Json CacheControl(string mark) {
+    if (mark == "1h") { return Document(new { type = "ephemeral", ttl = "1h" }); }
     return Document(new { type = "ephemeral" });
   }
 
@@ -813,4 +1001,167 @@ public class AnthropicClient : ILlmClient {
   string Failure(int status, string body) {
     return "Anthropic answered " + Convert.ToString(status) + ": " + body;
   }
+
+  /// Where a request's cache marks go (`AnthropicClient.MarksOf`): one entry for each of the app's tools, each system block
+  /// as it is sent and each message — "1h", "5m", or "" for none.
+  internal class Marks {
+    public List<string> Tools = [];
+    public List<string> System = [];
+    public List<string> Messages = [];
+  }
+
+  /// One place a mark may go, in the order Anthropic reads a request: its section (0 the tools, 1 the system, 2 the
+  /// messages), its index there, how long it is reused, and whether it has a block Anthropic caches.
+  internal class Place {
+    public int Section = 0;
+    public int Index = 0;
+    public LlmCacheStability Level = LlmCacheStability.Shared;
+    public bool Markable = false;
+  }
+
+  // The Anthropic Messages API on the wire. Its names are snake_case, so each field says its own external name — the
+  // class names stay Osy#'s and the JSON stays Anthropic's.
+
+  // ⭐ THE REQUEST IS TYPED, and the ignore condition is what makes it possible. Three of its keys must be ABSENT rather
+  // than null — `temperature` and `top_p` (the models that removed sampling reject the request when the key is present
+  // at ALL, so a null is not a way of leaving them out) and `tools` when the app declared none — and each is an
+  // independent axis, which written as anonymous objects is one body copied once per combination.
+  // `JsonSerializer.Serialize(body, new JsonSerializerOptions { DefaultIgnoreCondition = WhenWritingNull })` says it
+  // once, and it is what a C# author writes.
+  //
+  // ⚠ Branching the whole body on `AcceptsSampling` instead would be more than verbose: a sampling arm writes
+  // `"temperature": null` for every request that declares none, which is the key-is-present case the allowlist exists
+  // to avoid. All three provider kits share this shape.
+  //
+  // The MESSAGES stay anonymous objects (`List<Json>` below), because they are heterogeneous rather than optional: a
+  // text block, an image, a tool call and a tool result are four shapes sharing one position.
+
+  /// What goes UP. Every nullable member is one Anthropic must not see when it does not apply.
+  public class MessageRequest {
+    [ExternalName("model")] public string Model = "";
+    /// Always the block-array form, even for a plain prompt — see `AnthropicClient.SystemContent`.
+    [ExternalName("system")] public List<Json> System = [];
+    [ExternalName("messages")] public List<Json> Messages = [];
+    /// Absent when the app declared none.
+    [ExternalName("tools")] public List<Json>? Tools;
+    /// ⚠ REQUIRED by Anthropic, so there is always a number.
+    [ExternalName("max_tokens")] public int MaxTokens = 0;
+    [ExternalName("stream")] public bool Stream = false;
+    /// Set only for a model that still accepts sampling parameters — see `AnthropicClient.AcceptsSampling`.
+    [ExternalName("temperature")] public decimal? Temperature;
+    [ExternalName("top_p")] public decimal? TopP;
+    /// Absent when the model decides for itself, which is Anthropic's default.
+    [ExternalName("tool_choice")] public Json? ToolChoice;
+    /// The answer's shape, when the request asks for a document of a schema, and the effort, when it says one. Absent
+    /// when it says neither.
+    [ExternalName("output_config")] public Json? OutputConfig;
+    /// `{"type":"adaptive"}` when the request says its effort: the model decides how much to think, up to it. Absent
+    /// otherwise — the model's own default.
+    [ExternalName("thinking")] public Json? Thinking;
+  }
+
+  /// What comes back from a non-streaming call.
+  public class MessageResponse {
+    [ExternalName("content")] public List<Block> Content = [];
+    [ExternalName("stop_reason")] public string? StopReason;
+    [ExternalName("usage")] public AnthropicClient.Usage? Usage;
+  }
+
+  /// The same answer, keeping each block as the JSON it arrived as: a block the provider made for itself goes back
+  /// exactly so.
+  public class RawMessageResponse {
+    [ExternalName("content")] public List<Json> Content = [];
+  }
+
+  /// One block of the answer. `input` is the tool's arguments, handed on as the JSON text it arrived as.
+  public class Block {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("text")] public string? Text;
+    [ExternalName("id")] public string? Id;
+    [ExternalName("name")] public string? Name;
+    [ExternalName("input")] public Json? Input;
+    /// A text block's sources (web search cites what it found).
+    [ExternalName("citations")] public Json? Citations;
+    /// A server tool's result: which use it answers, and what it found.
+    [ExternalName("tool_use_id")] public string? ToolUseId;
+    [ExternalName("content")] public Json? Content;
+    /// A thinking block: its summary (often empty) and the signature it is checked by.
+    [ExternalName("thinking")] public string? Thinking;
+    [ExternalName("signature")] public string? Signature;
+  }
+
+  /// A block Anthropic made, as this client sends it back: the fields Anthropic's own blocks have, read from what the
+  /// caller handed back and written again — so nothing goes out that this client did not read (`ProvidersOwn`). Absent
+  /// fields stay absent.
+  internal class SentBlock {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("id")] public string? Id;
+    [ExternalName("name")] public string? Name;
+    [ExternalName("input")] public Json? Input;
+    [ExternalName("caller")] public Json? Caller;
+    [ExternalName("tool_use_id")] public string? ToolUseId;
+    [ExternalName("content")] public Json? Content;
+    [ExternalName("thinking")] public string? Thinking;
+    [ExternalName("signature")] public string? Signature;
+    [ExternalName("data")] public string? Data;
+  }
+
+  /// The token counts. ⚠ The meter prices from these — report what Anthropic reported.
+  public class Usage {
+    [ExternalName("input_tokens")] public int InputTokens;
+    [ExternalName("output_tokens")] public int OutputTokens;
+    [ExternalName("cache_creation_input_tokens")] public int? CacheCreationInputTokens;
+    [ExternalName("cache_read_input_tokens")] public int? CacheReadInputTokens;
+    /// The cache writes by how long they last: what `cache_creation_input_tokens` adds up.
+    [ExternalName("cache_creation")] public AnthropicClient.CacheCreation? CacheCreation;
+    /// How many times its own tools ran.
+    [ExternalName("server_tool_use")] public ServerToolUsage? ServerToolUse;
+  }
+
+  /// The tokens written to the cache, by how long they last. The meter prices an hour's at its own price.
+  public class CacheCreation {
+    [ExternalName("ephemeral_5m_input_tokens")] public int? FiveMinuteTokens;
+    [ExternalName("ephemeral_1h_input_tokens")] public int? HourTokens;
+  }
+
+  /// The uses of Anthropic's own tools in one answer. The meter prices them from the price book.
+  public class ServerToolUsage {
+    [ExternalName("web_search_requests")] public int? WebSearchRequests;
+    [ExternalName("web_fetch_requests")] public int? WebFetchRequests;
+  }
+
+  /// One server-sent event of a streamed answer. Every event carries its `type`; the rest of the fields belong to some
+  /// of them, which is why they are all nullable.
+  public class StreamEvent {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("message")] public StreamMessage? Message;
+    [ExternalName("content_block")] public Block? ContentBlock;
+    [ExternalName("delta")] public StreamDelta? Delta;
+    [ExternalName("usage")] public AnthropicClient.Usage? Usage;
+    [ExternalName("index")] public int? Index;
+  }
+
+  /// The same event, keeping the block that opens as the JSON it arrived as — a block the provider made whole goes back
+  /// exactly so.
+  public class RawStreamEvent {
+    [ExternalName("content_block")] public Json? ContentBlock;
+  }
+
+  public class StreamMessage {
+    [ExternalName("usage")] public AnthropicClient.Usage? Usage;
+  }
+
+  /// The changing part of an event: text as it is written, a tool's arguments as they are written, or the stop reason.
+  public class StreamDelta {
+    [ExternalName("type")] public string? Type;
+    [ExternalName("text")] public string? Text;
+    [ExternalName("partial_json")] public string? PartialJson;
+    [ExternalName("stop_reason")] public string? StopReason;
+    /// A thinking block's summary as it is written, and its signature.
+    [ExternalName("thinking")] public string? Thinking;
+    [ExternalName("signature")] public string? Signature;
+    /// A source the text cites (`citations_delta`).
+    [ExternalName("citation")] public Json? Citation;
+  }
 }
+

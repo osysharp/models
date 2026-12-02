@@ -1,0 +1,68 @@
+# restructure.plan — Osysharp.Models.Anthropic
+# Written by `osy restructure --plan`. It changes no source: review it in a diff, then choose
+#   a home: add `pin <Name> -> <Type>` under "pins";
+#   a name: edit the third column of its line in the rename list;
+#   a class or an actor stays a type where it is: add `keep <Name>` under "pins";
+#   a narrower member: add `private <Name>` or `internal <Name>` under "pins" (the tool never narrows by itself).
+# Run `osy restructure --plan` again: it keeps your lines and checks each one.
+# `osy restructure --apply` moves exactly the rows below, and refuses a plan the code no longer gives.
+#
+# folder: the whole package
+# 15 declarations: 14 given a home (0 as instance members, 0 beside their type), 0 tied, 0 with no home, 1 stay.
+# names: 14 renamed, 0 need a name, 0 keep theirs.
+
+## dependents — 6 projects use the package: read for what they name, rewritten by --apply, checked and tested with it
+../../Apps/harbour              app
+../../Apps/spendflow            app
+../../demo/agents-desk          app
+../../demo/policy-probe         app
+../../demo/policy-probe-agents  app
+../../starters/agents           app
+
+## docs — 1 page read, 2 osy samples: rewritten by --apply through the same map; a part of a sample that does not parse is left as it is
+README.md
+
+## homes — name, kind, home, as; why; how many references name it
+AnthropicBlock               class     -> AnthropicClient     nested class        # its users · 3 references in 2 files
+AnthropicCacheCreation       class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicMarks               class     -> AnthropicClient     nested class        # its one caller · 6 references in 1 file
+AnthropicMessageRequest      class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicMessageResponse     class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicPlace               class     -> AnthropicClient     nested class        # its one caller · 8 references in 1 file
+AnthropicRawMessageResponse  class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicRawStreamEvent      class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicSentBlock           class     -> AnthropicClient     nested class        # its one caller · 1 reference in 1 file
+AnthropicServerToolUsage     class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicStreamDelta         class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicStreamEvent         class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicStreamMessage       class     -> AnthropicClient     nested class        # its users · 1 reference in 1 file
+AnthropicUsage               class     -> AnthropicClient     nested class        # its users · 4 references in 2 files
+
+## stays
+AnthropicClient              class     # a class with behaviour stays its own type
+
+## ties — nothing is guessed: each stays where it is until you pin it
+
+## no home — nothing ties it to one of the folder's types; it stays
+
+## could be instance — its first parameter is its home, but it is published by name, a saga undo calls it, it has overloads or a caller passes null, so it stays static
+
+## could be private — every reference is inside its home; the tool never narrows, a reviewer may (`private <Name>` under "pins")
+
+## pins
+
+## rename list — old name, the tool's proposal, the name it gets. Edit the third column to choose another.
+AnthropicBlock               AnthropicClient.AnthropicBlock               AnthropicClient.Block                        # needs a name: one word (candidate `Block`); yours
+AnthropicCacheCreation       AnthropicClient.CacheCreation                AnthropicClient.CacheCreation
+AnthropicMarks               AnthropicClient.AnthropicMarks               AnthropicClient.Marks                        # needs a name: one word (candidate `Marks`); yours
+AnthropicMessageRequest      AnthropicClient.MessageRequest               AnthropicClient.MessageRequest
+AnthropicMessageResponse     AnthropicClient.MessageResponse              AnthropicClient.MessageResponse
+AnthropicPlace               AnthropicClient.AnthropicPlace               AnthropicClient.Place                        # needs a name: one word (candidate `Place`); yours
+AnthropicRawMessageResponse  AnthropicClient.RawMessageResponse           AnthropicClient.RawMessageResponse
+AnthropicRawStreamEvent      AnthropicClient.RawStreamEvent               AnthropicClient.RawStreamEvent
+AnthropicSentBlock           AnthropicClient.SentBlock                    AnthropicClient.SentBlock
+AnthropicServerToolUsage     AnthropicClient.ServerToolUsage              AnthropicClient.ServerToolUsage
+AnthropicStreamDelta         AnthropicClient.StreamDelta                  AnthropicClient.StreamDelta
+AnthropicStreamEvent         AnthropicClient.StreamEvent                  AnthropicClient.StreamEvent
+AnthropicStreamMessage       AnthropicClient.StreamMessage                AnthropicClient.StreamMessage
+AnthropicUsage               AnthropicClient.AnthropicUsage               AnthropicClient.Usage                        # needs a name: one word (candidate `Usage`); yours

@@ -13,6 +13,7 @@
   - `AnthropicStreamEvent` → `AnthropicClient.StreamEvent` (a class)
   - `AnthropicStreamMessage` → `AnthropicClient.StreamMessage` (a class)
   - `AnthropicUsage` → `AnthropicClient.Usage` (a class)
+- No longer public, so a project cannot name them: the classes `AnthropicMarks`, `AnthropicPlace` and `AnthropicSentBlock`. They are `AnthropicClient`'s own now.
 - Published tools, actions and actors keep their names: what calls them by name is unchanged.
 - A project moves when it bumps the kit: `use Osysharp.Models.Anthropic@2;`, then the calls above.
 

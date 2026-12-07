@@ -3,6 +3,7 @@
 using Osysharp.Llm;
 using Osysharp.Http;
 using RecipeBox;
+using Osysharp.Models.OpenAi;
 
 [TestFixture]
 void Keys() {
@@ -158,4 +159,42 @@ void a_model_that_reads_no_file_is_never_sent_one() {
   Assert.StartsWith("Osysharp.Llm.LlmRouteDenied|No model this call may go to reads the files it carries (SmallReasoner reads no PDF).",
     ReadRecipeFileOnO3Mini());
   Assert.Equal(0, Sent.Count());
+}
+
+/// A question with OpenAI's stand-in answering it, sent with `effort` and offering `tools`: its answer, or the type of
+/// what refused it.
+string AskedWith(LlmEffort? effort, List<LlmServerToolKind> tools) {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return Says("Twenty minutes.", 100, 0, 10);
+  });
+  var request = RequestOf("How long do lentils take?", "You help somebody cook.");
+  request.Effort = effort;
+  foreach (var kind in tools) { request.ServerTools.Add(new LlmServerTool { Kind = kind, MaxUses = 1 }); }
+  try { return (await Llm.Complete(request, new LlmCall())).Text(); }
+  catch (Exception e) { return e.Type; }
+}
+
+/// ⭐ PLATFORM-903. OpenAI's kit runs none of the provider's own web tools, and says so: a model of it lists none, and a
+/// request that offers web search is refused before anything is held, sent or metered — never sent with the tool dropped.
+[Test(Keys)]
+void an_openai_model_offered_web_search_is_refused_and_nothing_is_sent() {
+  Assert.Equal(0, new LlmModel { Client = new OpenAiClient(), Model = "gpt-4o-mini" }.ServerTools().Count);
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", AskedWith(null, [LlmServerToolKind.WebSearch]));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", AskedWith(null, [LlmServerToolKind.WebFetch]));
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(0, ModelCall.Count());
+}
+
+/// ⭐ PLATFORM-903. OpenAI's kit takes no effort: a model of it lists none, a request asking one goes out without it, and
+/// the meter keeps what the call asked.
+[Test(Keys)]
+void an_effort_the_model_does_not_take_is_not_sent_and_is_recorded() {
+  Assert.Equal(0, new LlmModel { Client = new OpenAiClient(), Model = "gpt-4o-mini" }.Efforts().Count);
+  Assert.Equal("Twenty minutes.", AskedWith(LlmEffort.High, []));
+  var body = Sent.Single().Body;
+  Assert.DoesNotContain("effort", body);
+  Assert.DoesNotContain("reasoning", body);
+  Assert.DoesNotContain("thinking", body);
+  Assert.Equal("High", ModelCall.Single().Effort);
 }

@@ -87,6 +87,10 @@ names a host, and a package granted nothing reaches nothing.
 
 ## What it does, and what it deliberately does not
 
+- **No effort, no web tools.** A model of this kit takes no effort (`LlmModel.Efforts()` is empty) and runs none of
+  OpenAI's own web tools (`LlmModel.ServerTools()` is empty). A request's `Effort` is not sent, and the meter row keeps
+  what the call asked (`ModelCall.Effort`); a request offering web search or web fetch is refused before anything is
+  held, sent or metered.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
   `Llm.Decide<T>` set), it goes out as `response_format` of type `json_schema` with `strict: false`. Strict mode
   demands every property be `required`, and a schema written from a type leaves a nullable member out of `required`,
@@ -178,6 +182,7 @@ From [`tests/caching.test.osy`](tests/caching.test.osy).
 using Osysharp.Llm;
 using Osysharp.Http;
 using RecipeBox;
+using Osysharp.Models.OpenAi;
 
 [Test(Keys)]
 void a_question_goes_out_in_openais_shape_and_its_answer_and_usage_come_back() {

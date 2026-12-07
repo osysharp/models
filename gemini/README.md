@@ -70,6 +70,10 @@ separate decision — see [`Osysharp.LlmRouter`](../llm-router) and [`Osysharp.L
 
 ## What it does, and what it deliberately does not
 
+- **No effort, no web tools.** A model of this kit takes no effort (`LlmModel.Efforts()` is empty) and runs none of
+  Gemini's own web tools (`LlmModel.ServerTools()` is empty). A request's `Effort` is not sent, and the meter row keeps
+  what the call asked (`ModelCall.Effort`); a request offering web search or web fetch is refused before anything is
+  held, sent or metered.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
   `Llm.Decide<T>` set), it goes out as `generationConfig.responseMimeType` (`application/json`) with
   `generationConfig.responseJsonSchema`. The answer comes back as the candidate's text, which is the JSON.
@@ -147,6 +151,7 @@ From [`tests/caching.test.osy`](tests/caching.test.osy).
 using Osysharp.Llm;
 using Osysharp.Http;
 using PlantNursery;
+using Osysharp.Models.Gemini;
 
 [Test(Keys)]
 void a_question_goes_out_in_geminis_shape_and_its_answer_and_usage_come_back() {

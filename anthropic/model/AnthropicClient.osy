@@ -652,12 +652,14 @@ public class AnthropicClient : ILlmClient {
   /// in the model's own turn, of a type Anthropic makes for the block's kind (`ProviderBlockTypes`): its own tool's call
   /// (one of its tools'), that tool's result, the model's thinking. What goes out is rebuilt from what was read
   /// (`SentBlock`), so a key the provider would read and this check did not — another spelling of `type`, a
-  /// second `type` — is never sent; and what is nested in it (a result's content, a call's input) is sent as the platform
-  /// writes it, after `Checked` has refused any source in it that is not text or base64 data, which Anthropic would
-  /// fetch from wherever it points. The values Anthropic checks (a signature, encrypted content) are kept exactly.
+  /// second `type` — is never sent; and what is nested in it (a result's content, a call's input) is sent as `Checked`
+  /// rebuilt it: a walk of its keys and its `source` objects, never of its text, so a fetched page's words are never read
+  /// as structure, and every `source` is inline text or base64 data, never a URL or a file Anthropic would go and get.
+  /// The values Anthropic checks (a signature, encrypted content) are kept exactly.
   ///
   /// SECURITY-INVARIANT(llm-provider-web-tools-are-held-to-the-orgs-policy): no block the app wrote reaches Anthropic as
-  /// one Anthropic made — guarded by tests/anthropic.test.osy `a_provider_block_the_app_made_is_refused_before_anything_is_sent`.
+  /// one Anthropic made — guarded by tests/anthropic.test.osy `a_provider_block_the_app_made_is_refused_before_anything_is_sent`
+  /// and `a_made_up_server_tool_result_is_refused`.
   Json ProvidersOwn(LlmMessage message, LlmContentBlock b) {
     Json canonical = Checked(message, b, b.ProviderJson!);
     var read = JsonSerializer.Deserialize<SentBlock>(canonical);
@@ -714,26 +716,70 @@ public class AnthropicClient : ILlmClient {
     return ["web_search", "web_fetch", "code_execution", "bash_code_execution", "text_editor_code_execution"];
   }
 
-  /// A provider-made document the caller hands back, as the platform writes it — checked on that writing, which is what
-  /// is sent: only in the model's own turn; every key spelled `type` spelled exactly so; and every `source` in it
-  /// text or base64 data (one flat object, every `type` in it `text` or `base64`) — never a URL or a file Anthropic
-  /// would go and get.
+  /// A provider-made document the caller hands back, checked on what is sent: only in the model's own turn, and rebuilt
+  /// from a walk of its keys (`Walked`) — what the walk read is exactly what goes out.
   Json Checked(LlmMessage message, LlmContentBlock b, string made) {
     if (message.Role != "assistant") {
       throw new ArgumentException($"A {b.Kind} block's provider JSON or citations go back only in the model's own turn "
         + "(an `assistant` message). Nothing was sent.");
     }
     Json parsed = made;
-    var written = JsonSerializer.Serialize(parsed);
-    if (Regex.IsMatch(written, "\"(?!type\")(?i:type)\"\\s*:")
-        || Regex.IsMatch(written, "\"source\"\\s*:\\s*\\{[^{}]*[{\\[]")
-        || Regex.IsMatch(written, "\"source\"\\s*:\\s*\\{(?![^{}]*\"type\"\\s*:)")
-        || Regex.IsMatch(written, "\"source\"\\s*:\\s*\\{[^{}]*\"type\"\\s*:\\s*\"(?!(text|base64)\")")) {
-      throw new ArgumentException($"A {b.Kind} block names a source Anthropic would fetch, or spells `type` another way: "
-        + "send back the blocks of the answer itself (`response.Content`). Nothing was sent.");
-    }
-    Json checkedJson = written;
+    Json checkedJson = Walked(b, parsed);
     return checkedJson;
+  }
+
+  /// A provider document, rebuilt from what was read, member by member. Words inside a string are never read as structure:
+  /// a fetched page's text may hold brackets, braces, quotes and the word "source". Refused (`NotAsItCame`, nothing sent):
+  /// a key that spells `type` another way, and a `source` that is not inline data (`InlineSource`). A duplicated key: the
+  /// copy the reader keeps is the only one checked and the only one sent. Depth is bounded by the JSON reader's own limit.
+  string Walked(LlmContentBlock b, Json? value) {
+    if (value == null) { return "null"; }
+    var text = JsonSerializer.Serialize(value).TrimStart();
+    if (text.StartsWith("{")) {
+      var members = JsonSerializer.Deserialize<Dictionary<string, Json>>(text);
+      var rebuilt = new Dictionary<string, Json>();
+      foreach (var key in members.Keys) {
+        if (key != "type" && key.ToLowerInvariant() == "type") { throw NotAsItCame(b); }
+        if (key == "source") { InlineSource(b, members[key]); }
+        Json inner = Walked(b, members[key]);
+        rebuilt[key] = inner;
+      }
+      return JsonSerializer.Serialize(rebuilt);
+    }
+    if (text.StartsWith("[")) {
+      List<Json> items = [];
+      foreach (var item in JsonSerializer.Deserialize<List<Json>>(text)) {
+        Json inner = Walked(b, item);
+        items.Add(inner);
+      }
+      return JsonSerializer.Serialize(items);
+    }
+    return text;
+  }
+
+  /// ⛔ A `source` Anthropic reads data from, never one it would fetch: one object whose keys are only `type`, `media_type`
+  /// and `data`, every value a JSON string, `type` "text" or "base64". Anything else (a url, a file_id, a nested object, a
+  /// second document) is refused.
+  void InlineSource(LlmContentBlock b, Json? source) {
+    if (source == null) { throw NotAsItCame(b); }
+    var text = JsonSerializer.Serialize(source).TrimStart();
+    if (!text.StartsWith("{")) { throw NotAsItCame(b); }
+    var members = JsonSerializer.Deserialize<Dictionary<string, Json>>(text);
+    List<string> inline = ["type", "media_type", "data"];
+    foreach (var key in members.Keys) {
+      if (!inline.Contains(key)) { throw NotAsItCame(b); }
+      var member = members[key];
+      if (member == null || !JsonSerializer.Serialize(member).TrimStart().StartsWith("\"")) { throw NotAsItCame(b); }
+    }
+    if (!members.ContainsKey("type")) { throw NotAsItCame(b); }
+    var kind = JsonSerializer.Deserialize<string>(JsonSerializer.Serialize(members["type"]));
+    if (kind != "text" && kind != "base64") { throw NotAsItCame(b); }
+  }
+
+  /// The refusal of a provider document the walk would not send.
+  ArgumentException NotAsItCame(LlmContentBlock b) {
+    return new ArgumentException($"A {b.Kind} block names a source Anthropic would fetch, or spells `type` another way: "
+      + "send back the blocks of the answer itself (`response.Content`). Nothing was sent.");
   }
 
   /// The system prompt. `SystemSegments` wins when it is set — that is the seam's rule. Each block carries the cache mark

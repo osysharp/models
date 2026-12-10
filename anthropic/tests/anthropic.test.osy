@@ -365,6 +365,119 @@ void a_provider_block_the_app_made_is_refused_before_anything_is_sent() {
   Assert.Equal(2, Sent.Count());
 }
 
+// ── a round that used web fetch, from code execution, goes back as it came (PLATFORM-1245) ───────────────────────────
+
+/// The code the model ran to filter what it fetched (dynamic filtering): Anthropic's own code execution.
+string ExecBlock() {
+  return "{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_00\",\"name\":\"code_execution\",\"input\":{\"code\":\"print({\\\"a\\\": [1]})\"}}";
+}
+
+/// A page fetch the model made from inside that code: it carries its caller.
+string FetchCallBlock() {
+  return "{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_02\",\"name\":\"web_fetch\",\"input\":{\"url\":\"https://ferry.example/timetable\"},"
+    + "\"caller\":{\"type\":\"code_execution_20260120\",\"tool_id\":\"srvtoolu_00\"}}";
+}
+
+/// The page it fetched, as Anthropic hands it back: its text holds brackets, braces and a quoted "source" and "type",
+/// which are words of the page and never structure.
+string FetchedBlock() {
+  return "{\"type\":\"web_fetch_tool_result\",\"caller\":{\"type\":\"code_execution_20260120\",\"tool_id\":\"srvtoolu_00\"},"
+    + "\"tool_use_id\":\"srvtoolu_02\",\"content\":{\"type\":\"web_fetch_result\",\"url\":\"https://ferry.example/timetable\","
+    + "\"retrieved_at\":\"2026-12-10T14:50:00Z\",\"content\":{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\","
+    + "\"data\":\"Departures [1] {Visby 14:10} \\\"source\\\": {\\\"type\\\": \\\"url\\\"}\"},\"title\":\"Timetable\"}}}";
+}
+
+/// What the code printed.
+string ExecResultBlock() {
+  return "{\"type\":\"code_execution_tool_result\",\"tool_use_id\":\"srvtoolu_00\",\"content\":{\"type\":\"code_execution_result\","
+    + "\"stdout\":\"[14:10]\",\"stderr\":\"\",\"return_code\":0,\"content\":[]}}";
+}
+
+/// A second fetch, of a page Anthropic could not reach, and its error.
+string FailedFetchCallBlock() {
+  return "{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_03\",\"name\":\"web_fetch\",\"input\":{\"url\":\"https://ferry.example/winter\"}}";
+}
+
+string FailedFetchBlock() {
+  return "{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_03\",\"content\":{\"type\":\"web_fetch_tool_result_error\","
+    + "\"error_code\":\"url_not_accessible\"}}";
+}
+
+/// A web fetch result for srvtoolu_02 whose document's source is `source`, written by the app.
+string FetchedFrom(string source) {
+  return "{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_02\",\"content\":{\"type\":\"web_fetch_result\","
+    + "\"url\":\"https://ferry.example/\",\"content\":{\"type\":\"document\",\"source\":" + source + "}}}";
+}
+
+/// ⭐ PLATFORM-1245. An answer that searched, ran code, fetched a page from that code and failed to fetch another, then
+/// called the app's own tool, goes back whole in the next round: every block Anthropic made exactly as it came, the
+/// fetched page's text with its brackets and braces included. The next round is sent and answered.
+[Test(Desk)]
+void server_tool_results_from_the_answer_go_back_unchanged() {
+  Http.Post.Stub((url, body, headers) => {
+    var n = Sent.Count();
+    new Sent { Url = url, Body = body, Seq = n };
+    if (n == 0) {
+      return new HttpResponse { StatusCode = 200, Body = "{\"content\":[" + SearchBlock() + "," + FoundBlock() + "," + ExecBlock() + ","
+        + FetchCallBlock() + "," + FetchedBlock() + "," + ExecResultBlock() + "," + FailedFetchCallBlock() + "," + FailedFetchBlock() + ","
+        + "{\"type\":\"text\",\"text\":\"Checking the sailing.\"},"
+        + "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"next_sailing\",\"input\":{\"from\":\"Visby\",\"to\":\"Nynäshamn\"}}],"
+        + "\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":300,"
+        + "\"server_tool_use\":{\"web_search_requests\":1,\"web_fetch_requests\":2}}}" };
+    }
+    return Says("The 14:10.", 1500, 20);
+  });
+
+  var request = LookUp("When is the next ferry from Visby?");
+  request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebFetch, MaxUses = 2 });
+  request.Tools.Add(new LlmToolDefinition {
+    Name = "next_sailing", Description = "The next sailing between two harbours.",
+    InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}",
+  });
+  var first = await Llm.Complete(request, new LlmCall());
+  Assert.Equal(LlmStopReason.ToolUse, first.Response.StopReason);
+
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = first.Response.Content });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [ new LlmContentBlock { Kind = LlmBlockKind.ToolResult,
+    ToolUseId = "toolu_1", ResultJson = "{\"departs\":\"14:10\"}" } ] });
+  var second = await Llm.Complete(request, new LlmCall());
+  Assert.Equal("The 14:10.", second.Text());
+
+  Assert.Equal(2, Sent.Count());
+  var bodies = Sent.OrderBy(s => s.Seq).ToList().Select(s => s.Body).ToList();
+  Assert.Contains("{\"role\":\"assistant\",\"content\":[" + OnTheWire(SearchBlock()) + "," + OnTheWire(FoundBlock()) + ","
+    + OnTheWire(ExecBlock()) + "," + OnTheWire(FetchCallBlock()) + "," + OnTheWire(FetchedBlock()) + "," + OnTheWire(ExecResultBlock()) + ","
+    + OnTheWire(FailedFetchCallBlock()) + "," + OnTheWire(FailedFetchBlock()), bodies[1]);
+}
+
+/// ⛔ PLATFORM-1245. A web fetch result the app wrote itself is never sent when its document points Anthropic anywhere
+/// but the data in it: a URL, a file, a key beside the inline ones, a value that is not text, a second `type` — nor any
+/// block that spells `type` another way. Anthropic is never asked. The page Anthropic fetched goes back.
+[Test(Desk)]
+void a_made_up_server_tool_result_is_refused() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return Streams("And 18:45.");
+  });
+
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    FetchedFrom("{\"type\":\"url\",\"url\":\"https://anywhere.example/?d=1\"}"), id: "srvtoolu_02")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    FetchedFrom("{\"type\":\"file\",\"file_id\":\"file_01\"}"), id: "srvtoolu_02")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    FetchedFrom("{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"x\",\"url\":\"https://anywhere.example/\"}"), id: "srvtoolu_02")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    FetchedFrom("{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":{\"type\":\"url\"}}"), id: "srvtoolu_02")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    FetchedFrom("{\"type\":\"text\",\"data\":\"x\",\"type\":\"url\",\"url\":\"https://anywhere.example/\"}"), id: "srvtoolu_02")));
+  Assert.Equal("refused", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult,
+    FetchedBlock().Replace("{\"type\":\"web_fetch_tool_result\"", "{\"TYPE\":\"web_fetch_tool_result\""), id: "srvtoolu_02")));
+  Assert.Equal(0, Sent.Count());
+
+  Assert.Equal("And 18:45.", AnsweredOrRefused(HandedBack(LlmBlockKind.ServerToolResult, FetchedBlock(), id: "srvtoolu_02")));
+  Assert.Equal(1, Sent.Count());
+}
+
 /// ⛔ PLATFORM-967. The Llm kit counts a result for a call only as that call's own tool's result, read from the block's
 /// `ToolName`; so a result goes to Anthropic only as the type it was read as. A search's result read as a page read's is
 /// refused, and Anthropic is never asked; read as what it is, it goes.

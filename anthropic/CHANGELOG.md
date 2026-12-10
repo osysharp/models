@@ -1,5 +1,10 @@
 # Osysharp.Models.Anthropic — changes
 
+## 2.1.1
+- An answer that used web search or web fetch goes back in the next round as it came: a fetched page whose text holds
+  brackets or braces is no longer refused. A provider block the app wrote that points Anthropic at a URL or a file is
+  still refused.
+
 ## 2.1.0
 On Osysharp.Llm 4.8.
 - A request asking for its thinking shown (`LlmRequest.ThinkingShown`) goes out, on a model that thinks, with adaptive

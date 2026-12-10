@@ -153,7 +153,8 @@ public class AnthropicClient : ILlmClient {
   /// meter prices from — with the whole answer (`Content`), so the caller sends back every block as it came.
   ///
   /// A block Anthropic makes for itself is handed on whole once it is complete (`ProviderBlock`): its own tool's call,
-  /// what the tool found, the model's thinking with its signature. A paused turn (`pause_turn`) is continued, as in
+  /// what the tool found, the model's thinking with its signature. The thinking's words also go on as they arrive
+  /// (`ThinkingDelta`) when the request asked for them as `Summarized`. A paused turn (`pause_turn`) is continued, as in
   /// `Complete`, and its events go on in the same stream.
   internal stream<LlmStreamEvent> Stream(LlmRequest request) {
     var inputTokens = 0;
@@ -247,6 +248,10 @@ public class AnthropicClient : ILlmClient {
             }
           } else if (delta != null && delta.Type == "thinking_delta") {
             thinking = thinking + (delta.Thinking ?? "");
+            // The summary's words as they are written, when the request asked for them; the block still goes on whole.
+            if (request.ThinkingShown == LlmThinkingShown.Summarized && (delta.Thinking ?? "") != "") {
+              yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ThinkingDelta, Delta = delta.Thinking ?? "" };
+            }
           } else if (delta != null && delta.Type == "signature_delta") {
             signature = signature + (delta.Signature ?? "");
           } else if (delta != null && delta.Type == "citations_delta" && delta.Citation != null) {
@@ -422,7 +427,12 @@ public class AnthropicClient : ILlmClient {
     } else if (effort != "") {
       body.OutputConfig = new { effort = effort };
     }
-    if (effort != "" && Thinks(request.Model)) { body.Thinking = new { type = "adaptive" }; }
+    // Asking for the thinking shown (`ThinkingShown`) turns it on too, with how it is shown beside it (`display`).
+    if (Thinks(request.Model) && request.ThinkingShown != null) {
+      body.Thinking = new { type = "adaptive", display = request.ThinkingShown == LlmThinkingShown.Summarized ? "summarized" : "omitted" };
+    } else if (effort != "" && Thinks(request.Model)) {
+      body.Thinking = new { type = "adaptive" };
+    }
 
     return JsonSerializer.Serialize(body,
       new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });

@@ -1,0 +1,119 @@
+// Osysharp.Models.Anthropic — the model's thinking shown as summaries (`LlmRequest.ThinkingShown`): what goes out to ask
+// for it, and how its words reach the caller as they are written (`LlmStreamEventKind.ThinkingDelta`). `Http.Post.Stub`
+// and `Http.StreamEvents.Stub` stand in for the API, as in anthropic.test.osy: nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Http;
+using FerryDesk;
+
+[TestFixture]
+void ThinkingDesk() {
+  Secret.Anthropic.Stub("sk-ant-test");
+}
+
+/// A streamed answer that thinks first, in two pieces, then answers.
+List<string> ThinksThenAnswers() {
+  return [
+    "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3000,\"output_tokens\":1}}}",
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Reading the timetable. \"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"The 14:10 is the first after noon.\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-1\"}}",
+    "{\"type\":\"content_block_stop\",\"index\":0}",
+    "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"The 14:10.\"}}",
+    "{\"type\":\"content_block_stop\",\"index\":1}",
+    "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":40}}",
+  ];
+}
+
+/// One event as a line: its kind, and its words where it carries some.
+string Described(LlmStreamEvent e) {
+  if (e.Kind == LlmStreamEventKind.ProviderBlock) { return "ProviderBlock:" + e.Block!.Kind.ToString() + ":" + (e.Block!.Text ?? ""); }
+  if (e.Kind == LlmStreamEventKind.MessageComplete) { return "MessageComplete"; }
+  return e.Kind.ToString() + ":" + (e.Delta ?? "");
+}
+
+/// The question streamed to the desk's model with `shown` and `effort` asked: every event, in order, as a line.
+List<string> StreamedEvents(LlmThinkingShown? shown, LlmEffort? effort) {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body, Seq = Sent.Count() };
+    return ThinksThenAnswers();
+  });
+  var request = RequestOf("Which sailing gets two cars to Visby after noon on Friday?");
+  request.ThinkingShown = shown;
+  request.Effort = effort;
+  List<string> events = [];
+  await foreach (var e in Llm.Stream(request, new LlmCall { Model = "Desk" })) { events.Add(Described(e)); }
+  return events;
+}
+
+/// The question sent whole to the desk's model `name` with `shown` and `effort` asked; what went out.
+string SentAsking(string name, LlmThinkingShown? shown, LlmEffort? effort) {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Body = body, Seq = Sent.Count() };
+    return new HttpResponse { StatusCode = 200, Body = "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],"
+      + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}" };
+  });
+  var request = RequestOf("Which sailing gets two cars to Visby after noon on Friday?");
+  request.ThinkingShown = shown;
+  request.Effort = effort;
+  await Llm.Complete(request, new LlmCall { Model = name });
+  return Sent.OrderBy(s => s.Seq).ToList().Last().Body;
+}
+
+/// ⭐ PLATFORM-1243 A1. A request asking for its thinking shown as summaries goes out with adaptive thinking and
+/// `display: "summarized"` beside it — with an effort, and without one (asking to see the thinking turns it on, on a model
+/// that thinks). Asking for it omitted says so. A model that does not think is sent no thinking at all, whatever is asked.
+[Test(ThinkingDesk)]
+void A_request_asking_for_summaries_sends_display_summarized() {
+  var withEffort = SentAsking("Desk", LlmThinkingShown.Summarized, LlmEffort.High);
+  Assert.Contains("\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}", withEffort);
+  Assert.Contains("\"output_config\":{\"effort\":\"high\"}", withEffort);
+
+  var withoutEffort = SentAsking("Desk", LlmThinkingShown.Summarized, null);
+  Assert.Contains("\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}", withoutEffort);
+  Assert.DoesNotContain("effort", withoutEffort);
+
+  var omitted = SentAsking("Desk", LlmThinkingShown.Omitted, LlmEffort.High);
+  Assert.Contains("\"thinking\":{\"type\":\"adaptive\",\"display\":\"omitted\"}", omitted);
+
+  var older = SentAsking("Haiku45", LlmThinkingShown.Summarized, LlmEffort.High);
+  Assert.DoesNotContain("thinking", older);
+  Assert.DoesNotContain("display", older);
+}
+
+/// ⭐ PLATFORM-1243 A2. Each `thinking_delta` reaches the caller as a `ThinkingDelta` with its words, in the order they
+/// came and before the block ends; the whole block (with its signature, to send back) still follows as a
+/// `ProviderBlock`, then the answer and the closing event.
+[Test(ThinkingDesk)]
+void Thinking_deltas_stream_as_they_arrive() {
+  var events = StreamedEvents(LlmThinkingShown.Summarized, LlmEffort.High);
+  Assert.Equal(new List<string> {
+    "ThinkingDelta:Reading the timetable. ",
+    "ThinkingDelta:The 14:10 is the first after noon.",
+    "ProviderBlock:Thinking:Reading the timetable. The 14:10 is the first after noon.",
+    "TextDelta:The 14:10.",
+    "MessageComplete",
+  }, events);
+  Assert.Contains("\"display\":\"summarized\"", Sent.Single().Body);
+}
+
+/// ⭐ PLATFORM-1243 A3. A request that asks for nothing goes out as before — adaptive thinking with no `display` when it
+/// says an effort, no thinking when it says none — and streams as before: no `ThinkingDelta`, the thinking whole at the
+/// block's end.
+[Test(ThinkingDesk)]
+void A_request_without_the_ask_is_unchanged() {
+  var events = StreamedEvents(null, LlmEffort.High);
+  Assert.Equal(new List<string> {
+    "ProviderBlock:Thinking:Reading the timetable. The 14:10 is the first after noon.",
+    "TextDelta:The 14:10.",
+    "MessageComplete",
+  }, events);
+  var streamed = Sent.Single().Body;
+  Assert.Contains("\"thinking\":{\"type\":\"adaptive\"}", streamed);
+  Assert.DoesNotContain("display", streamed);
+
+  var plain = SentAsking("Desk", null, null);
+  Assert.DoesNotContain("thinking", plain);
+  Assert.DoesNotContain("display", plain);
+}

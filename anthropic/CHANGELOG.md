@@ -1,5 +1,14 @@
 # Osysharp.Models.Anthropic — changes
 
+## 2.1.0
+On Osysharp.Llm 4.8.
+- A request asking for its thinking shown (`LlmRequest.ThinkingShown`) goes out, on a model that thinks, with adaptive
+  thinking and `display` beside it: `"summarized"` or `"omitted"`. With no effort said, asking for it turns adaptive
+  thinking on. A model that does not think is sent no thinking, whatever is asked.
+- Streamed with `Summarized`, each `thinking_delta` reaches the caller as a `ThinkingDelta` in the order it came, before
+  the block ends; the whole block, with its signature, still follows as a `ProviderBlock`.
+- A request that asks for nothing goes out and streams exactly as before.
+
 ## 2.0.0
 - Grouped into classes (`osy restructure`). Calls move:
   - `AnthropicBlock` → `AnthropicClient.Block` (a class)

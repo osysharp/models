@@ -3,7 +3,8 @@ namespace Osysharp.Models.OpenAi;
 using Osysharp.Http;
 using Osysharp.Llm;
 
-/// The OpenAI Chat Completions API as an `ILlmClient`. Name it on the model it serves:
+/// The OpenAI Chat Completions API as an `ILlmClient` — and, for a request that offers web search, the Responses API
+/// (`OpenAiClient.Responses.osy`). Name it on the model it serves:
 ///
 ///   app.Llm = new LlmSetup { Models = [
 ///     new LlmModel { Name = "Fast", Client = new OpenAiClient { ApiKey = Secret.OpenAi }, Model = "gpt-4o-mini" },
@@ -42,6 +43,8 @@ public class OpenAiClient : ILlmClient {
   public bool LegacyMaxTokens = false;
 
   internal LlmResponse Complete(LlmRequest request) {
+    // A request offering web search, or going on from OpenAI's own blocks, goes to the Responses API (`OnResponses`).
+    if (OnResponses(request)) { return CompleteOnResponses(request); }
     var r = Http.Post(BaseUrl + "/v1/chat/completions", Body(request, false), "application/json", Headers(false));
     if (!r.IsSuccess) { throw new ExternalServiceException(Failure(r.StatusCode, r.Body)); }
 
@@ -86,6 +89,10 @@ public class OpenAiClient : ILlmClient {
   /// the id and the function name, later ones append `arguments` — so the ids are remembered per index and one
   /// `ToolUseStart` is emitted per call, with its arguments after it.
   internal stream<LlmStreamEvent> Stream(LlmRequest request) {
+    if (OnResponses(request)) {
+      foreach (var e in StreamOnResponses(request)) { yield return e; }
+      yield break;
+    }
     var announced = new Dictionary<int, string>();
     var inputTokens = 0;
     var outputTokens = 0;
@@ -384,98 +391,6 @@ public class OpenAiClient : ILlmClient {
     return root == "https://api.openai.com";
   }
 
-  /// ⭐ THE CACHE'S ROUTING KEY (`prompt_cache_key`): 32 hex characters of the SHA-256 of the model and the request's stable
-  /// prefix — its tools, its system prompt and its messages up to the last `Shared` or `Session` one. So every turn of one
-  /// session shares one key, and what a turn adds (`Turn`) never changes it; requests with the same instructions share
-  /// one ("Keep related requests on the same `prompt_cache_key`"). Null — nothing sent — when the request holds nothing
-  /// that is reused.
-  string? PromptCacheKey(LlmRequest request) {
-    var prefix = request.Model;
-    var reused = false;
-    if (request.Tools.Count > 0 && request.ToolsStability != LlmCacheStability.Turn) {
-      reused = true;
-      foreach (var t in request.Tools) { prefix = prefix + "\n" + t.Name + "\n" + t.Description + "\n" + t.InputSchemaJson; }
-    }
-    if (request.SystemSegments.Count > 0) {
-      foreach (var segment in request.SystemSegments) {
-        if (segment.Stability != LlmCacheStability.Turn && segment.Content != "") {
-          reused = true;
-          prefix = prefix + "\n" + segment.Content;
-        }
-      }
-    } else if ((request.SystemPrompt ?? "") != "") {
-      reused = true;
-      prefix = prefix + "\n" + request.SystemPrompt!;
-    }
-    var last = -1;
-    var at = 0;
-    foreach (var m in request.Messages) {
-      if (m.Stability != LlmCacheStability.Turn) { last = at; }
-      at = at + 1;
-    }
-    at = 0;
-    foreach (var m in request.Messages) {
-      if (at <= last) {
-        reused = true;
-        prefix = prefix + "\n" + m.Role + ":" + JsonSerializer.Serialize(m.Content);
-      }
-      at = at + 1;
-    }
-    if (!reused) { return null; }
-    return Crypto.Sha256Hex(prefix).Substring(0, 32);
-  }
-
-  /// ⭐ HOW OPENAI CACHES A MODEL (`LlmModel.Caching()`): automatic (OpenAI caches the prompt's prefix itself), with the
-  /// read and write factors of OpenAI's own price list (developers.openai.com/api/docs/pricing, standard tier, read
-  /// 2026-11-30) — a model is named there or it is `None`, never guessed from its family:
-  ///   - a read at 0.05 and a 30-minute write at 1.25 times `Input`: gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-sol, gpt-6.1-terra;
-  ///   - a read at 0.1 and a 30-minute write at 1.25: gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra,
-  ///     gpt-5.6-luna (30 minutes — the only lifetime Chat Completions takes, refreshed by every read);
-  ///   - a read at 0.1 and no charge to write: gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.2, gpt-5.1, gpt-5,
-  ///     gpt-5-mini, gpt-5-nano;
-  ///   - a read at 0.25, no charge to write: gpt-4.1, gpt-4.1-mini, o3; at 0.5: gpt-4o, gpt-4o-mini.
-  /// A dated snapshot (`gpt-4o-2024-08-06`) answers as its model. Anything else — a model the list does not name (o1,
-  /// o3-mini, o4-mini, the -pro models, a newer one) — and a client pointed at another endpoint (`BaseUrl`): `None`, priced
-  /// and reserved at the conservative rates, so a call is never settled or held below what may be billed.
-  /// Wherever writes may be billed (the 1.25 models, and `None`) a write is settled beside the prompt (`Written`), so the
-  /// declaration says `WritesBesidePrompt` and the prompt is held at input plus the write. The free-write models report
-  /// no writes.
-  public LlmCaching CachingOf(string model) {
-    if (!ServesOpenAisOwn()) { return Undeclared(); }
-    var name = Regex.Replace(model.Trim().ToLower(), "-[0-9]{4}-[0-9]{2}-[0-9]{2}$", "");
-    if (name == "gpt-6.2-astra" || name == "gpt-6.2-sol" || name == "gpt-6.1-sol" || name == "gpt-6.1-terra") {
-      return WritesHalfHour(0.05m);
-    }
-    if (name == "gpt-6-astra" || name == "gpt-6-sol" || name == "gpt-6-luna"
-        || name == "gpt-5.6-sol" || name == "gpt-5.6-terra" || name == "gpt-5.6-luna") {
-      return WritesHalfHour(0.1m);
-    }
-    if (name == "gpt-5.5" || name == "gpt-5.4" || name == "gpt-5.4-mini" || name == "gpt-5.4-nano" || name == "gpt-5.2"
-        || name == "gpt-5.1" || name == "gpt-5" || name == "gpt-5-mini" || name == "gpt-5-nano") {
-      return WritesFree(0.1m);
-    }
-    if (name == "gpt-4.1" || name == "gpt-4.1-mini" || name == "o3") { return WritesFree(0.25m); }
-    if (name == "gpt-4o" || name == "gpt-4o-mini") { return WritesFree(0.5m); }
-    return Undeclared();
-  }
-
-  /// `None`: nothing declared of the cache — but a write it reports is still settled beside the prompt.
-  LlmCaching Undeclared() { return new LlmCaching { WritesBesidePrompt = true }; }
-
-  /// Automatic, a write lasting 30 minutes at 1.25 times `Input`, reads at `read`.
-  /// Its writes are settled beside the prompt (`Written`), so it is reserved at input plus the write.
-  LlmCaching WritesHalfHour(decimal read) {
-    return new LlmCaching { Kind = LlmCacheKind.Automatic, MinimumTokens = 1024, ReadFactor = read, WritesBesidePrompt = true,
-      Lifetimes = [ new LlmCacheTerm { Minutes = 30, WriteFactor = 1.25m } ] };
-  }
-
-  /// Automatic, a write charged nothing more than `Input` (in memory, or kept up to 24 hours), reads at `read`.
-  LlmCaching WritesFree(decimal read) {
-    return new LlmCaching { Kind = LlmCacheKind.Automatic, MinimumTokens = 1024, ReadFactor = read,
-      Lifetimes = [ new LlmCacheTerm { Minutes = 5, WriteFactor = 1 }, new LlmCacheTerm { Minutes = 1440, WriteFactor = 1 } ] };
-  }
-
-
   /// The cached part of the prompt, which OpenAI counts INSIDE `prompt_tokens`.
   /// ⛔ WHICH IS WHY THE CALLER SUBTRACTS IT, AND THE C# ADAPTER DID NOT. Reporting `prompt_tokens` as the input count
   /// AND `cached_tokens` beside it charges the cached prefix twice — once at the full input rate and again at the
@@ -506,99 +421,4 @@ public class OpenAiClient : ILlmClient {
     return "OpenAI answered " + Convert.ToString(status) + ": " + body;
   }
 
-  // The OpenAI Chat Completions API on the wire. Its names are snake_case, so each field says its own external name —
-  // the class names stay Osy#'s and the JSON stays OpenAI's.
-
-  // ⭐ THE REQUEST IS TYPED HERE, AND THAT IS THE DIFFERENCE FROM `Osysharp.Models.Anthropic`. Three of its keys must be ABSENT
-  // rather than null — exactly one of `max_completion_tokens`/`max_tokens`, `stream_options` only beside `stream: true`,
-  // and `tools`, which OpenAI refuses as an empty array — and the three are independent, so the anonymous form would be
-  // EIGHT copies of one body. `JsonSerializer.Serialize(body, new JsonSerializerOptions { DefaultIgnoreCondition =
-  // WhenWritingNull })` says it once, which is also what a C# author writes.
-  //
-  // The MESSAGES are still anonymous objects (`List<Json>` below) because they are heterogeneous rather than optional:
-  // a text turn, an image turn, a tool call and a tool result are four shapes, and a class per shape would add names
-  // without adding meaning.
-
-  /// What goes UP. Every nullable member is one OpenAI must not see when it does not apply.
-  public class ChatRequest {
-    [ExternalName("model")] public string Model = "";
-    [ExternalName("messages")] public List<Json> Messages = [];
-    /// Absent when the app declared no tools: OpenAI refuses `"tools": []`.
-    [ExternalName("tools")] public List<Json>? Tools;
-    /// Exactly ONE of these two is ever set — see `OpenAiClient.LegacyMaxTokens`.
-    [ExternalName("max_completion_tokens")] public int? MaxCompletionTokens;
-    [ExternalName("max_tokens")] public int? MaxTokens;
-    [ExternalName("temperature")] public decimal? Temperature;
-    [ExternalName("top_p")] public decimal? TopP;
-    /// Set only when streaming. `stream_options` is legal only beside it.
-    [ExternalName("stream")] public bool? Stream;
-    [ExternalName("stream_options")] public OpenAiClient.StreamOptions? StreamOptions;
-    /// Absent when the model decides for itself, which is OpenAI's default.
-    [ExternalName("tool_choice")] public Json? ToolChoice;
-    /// The answer's shape, when the request asks for a document of a schema. Absent for free text.
-    [ExternalName("response_format")] public Json? ResponseFormat;
-    /// Routes requests that share a stable prefix to the same cache (`OpenAiClient.PromptCacheKey`). Absent on another
-    /// endpoint, and when nothing in the request is reused.
-    [ExternalName("prompt_cache_key")] public string? PromptCacheKey;
-  }
-
-  /// ⚠ `include_usage` IS WHAT MAKES A STREAM METERABLE. Without it the token counts never arrive, and the last event of
-  /// the stream — the one the call is priced from — carries zeros.
-  public class StreamOptions {
-    [ExternalName("include_usage")] public bool IncludeUsage = true;
-  }
-
-  /// What comes back from a non-streaming call.
-  public class ChatResponse {
-    [ExternalName("choices")] public List<Choice> Choices = [];
-    [ExternalName("usage")] public OpenAiClient.Usage? Usage;
-  }
-
-  /// One choice. A non-streaming answer fills `message`; a streamed chunk fills `delta` — one class, because they are the
-  /// same position in the same envelope.
-  public class Choice {
-    [ExternalName("message")] public ResponseMessage? Message;
-    [ExternalName("delta")] public ResponseMessage? Delta;
-    [ExternalName("finish_reason")] public string? FinishReason;
-  }
-
-  public class ResponseMessage {
-    [ExternalName("content")] public string? Content;
-    [ExternalName("tool_calls")] public List<ToolCall>? ToolCalls;
-  }
-
-  /// One tool call. ⚠ In a STREAM only the first delta for an `index` carries `id` and `function.name`; the ones after it
-  /// carry only more `arguments`. That is why the client remembers the id per index.
-  public class ToolCall {
-    [ExternalName("index")] public int? Index;
-    [ExternalName("id")] public string? Id;
-    [ExternalName("function")] public ToolCallFunction? Function;
-  }
-
-  /// ⚠ `arguments` IS JSON *TEXT*, not a document — OpenAI's own shape, and the opposite of Anthropic's `input`. It is
-  /// carried as text in both directions, which is exactly what the seam's `InputJson` holds.
-  public class ToolCallFunction {
-    [ExternalName("name")] public string? Name;
-    [ExternalName("arguments")] public string? Arguments;
-  }
-
-  /// The token counts. ⚠ The meter prices from these, and `prompt_tokens` INCLUDES the cached prefix — see
-  /// `OpenAiClient.Cached`, which is why the client subtracts it rather than reporting both.
-  public class Usage {
-    [ExternalName("prompt_tokens")] public int PromptTokens;
-    [ExternalName("completion_tokens")] public int CompletionTokens;
-    [ExternalName("prompt_tokens_details")] public OpenAiClient.PromptTokensDetails? PromptTokensDetails;
-  }
-
-  public class PromptTokensDetails {
-    [ExternalName("cached_tokens")] public int CachedTokens;
-    /// The prompt tokens written to the cache (gpt-5.6 and later), billed at the write rate. Absent on earlier models.
-    [ExternalName("cache_write_tokens")] public int? CacheWriteTokens;
-  }
-
-  /// One chunk of a streamed answer. The final chunk carries `usage` and no choices.
-  public class StreamChunk {
-    [ExternalName("choices")] public List<Choice>? Choices;
-    [ExternalName("usage")] public OpenAiClient.Usage? Usage;
-  }
 }

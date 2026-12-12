@@ -175,13 +175,31 @@ string AskedWith(LlmEffort? effort, List<LlmServerToolKind> tools) {
   catch (Exception e) { return e.Type; }
 }
 
-/// ⭐ PLATFORM-903. OpenAI's kit runs none of the provider's own web tools, and says so: a model of it lists none, and a
-/// request that offers web search is refused before anything is held, sent or metered — never sent with the tool dropped.
+/// A question offering `kind` on the box's model named `model`: its answer, or the type of what refused it.
+[SuppressWarning("observability-catch-without-log")]
+string OfferedOn(string model, LlmServerToolKind kind) {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return Says("Twenty minutes.", 100, 0, 10);
+  });
+  var request = RequestOf("How long do lentils take?", "You help somebody cook.");
+  request.ServerTools.Add(new LlmServerTool { Kind = kind, MaxUses = 1 });
+  try { return (await Llm.Complete(request, new LlmCall { Model = model })).Text(); }
+  catch (Exception e) { return e.Type; }
+}
+
+/// ⭐ PLATFORM-903, PLATFORM-1293 (A12). OpenAI has no web fetch, and some of its models no search: a model lists only what
+/// it runs, and a request offering what it does not — a fetch on any model, a search on gpt-4o-mini or on an endpoint that
+/// only speaks OpenAI's wire — is refused before anything is held, sent or metered, never sent with the tool dropped.
 [Test(Keys)]
-void an_openai_model_offered_web_search_is_refused_and_nothing_is_sent() {
+void an_openai_model_offered_a_web_tool_it_does_not_run_is_refused_and_nothing_is_sent() {
   Assert.Equal(0, new LlmModel { Client = new OpenAiClient(), Model = "gpt-4o-mini" }.ServerTools().Count);
+  Assert.False(new LlmModel { Client = new OpenAiClient(), Model = "gpt-4.1" }.ServerTools().Contains(LlmServerToolKind.WebFetch));
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", AskedWith(null, [LlmServerToolKind.WebSearch]));
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", AskedWith(null, [LlmServerToolKind.WebFetch]));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Searcher", LlmServerToolKind.WebFetch));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Reasoner", LlmServerToolKind.WebFetch));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Proxied", LlmServerToolKind.WebSearch));
   Assert.Equal(0, Sent.Count());
   Assert.Equal(0, ModelCall.Count());
 }

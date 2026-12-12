@@ -1,0 +1,186 @@
+namespace Osysharp.Models.OpenAi;
+
+using Osysharp.Llm;
+
+/// The Responses API's items, both ways: what an answer's output is read as (`BlocksOf`), and what OpenAI made goes back
+/// as, checked and rebuilt (`OpenAisOwn`).
+public partial class OpenAiClient {
+  // ── what comes back ───────────────────────────────────────────────────────────────────────────────────────────
+
+  List<LlmContentBlock> OutputBlocks(List<Json> output) {
+    List<LlmContentBlock> blocks = [];
+    foreach (var item in output) {
+      string raw = item;
+      foreach (var b in BlocksOf(raw)) { blocks.Add(b); }
+    }
+    return blocks;
+  }
+
+  /// One output item as the caller sees it: the model's reasoning as `Thinking` (its summary as the text, the item whole
+  /// as `ProviderJson`); a search OpenAI ran as a `ServerToolUse` and, because it has already run, its
+  /// `ServerToolResult`; the model's words as `Text`, with the sources they cite (`annotations`) as `CitationsJson`; a call
+  /// of the app's own tool as `ToolUse`, paired by its `call_id`. Nothing for an item of a kind this client does not know.
+  List<LlmContentBlock> BlocksOf(string raw) {
+    var item = JsonSerializer.Deserialize<OutputItem>(raw);
+    if (item.Type == "reasoning") {
+      var summary = item.Summary == null ? "" : string.Join("\n\n", item.Summary!.Select(s => s.Text));
+      return [ new LlmContentBlock { Kind = LlmBlockKind.Thinking, Text = summary, ProviderJson = raw } ];
+    }
+    if (item.Type == "web_search_call") {
+      string action = item.Action ?? "{}";
+      return [
+        new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse, ToolUseId = item.Id ?? "", ToolName = "web_search", InputJson = action,
+                              ProviderJson = raw },
+        new LlmContentBlock { Kind = LlmBlockKind.ServerToolResult, ToolUseId = item.Id ?? "", ToolName = "web_search_tool_result",
+                              ProviderJson = raw },
+      ];
+    }
+    if (item.Type == "function_call") {
+      var arguments = item.Arguments ?? "";
+      return [ new LlmContentBlock { Kind = LlmBlockKind.ToolUse, ToolUseId = item.CallId ?? "", ToolName = item.Name ?? "",
+                                     InputJson = arguments == "" ? "{}" : arguments } ];
+    }
+    List<LlmContentBlock> words = [];
+    if (item.Type == "message" && item.Content != null) {
+      foreach (var part in item.Content!) {
+        if (part.Type == "output_text") {
+          var text = new LlmContentBlock { Kind = LlmBlockKind.Text, Text = part.Text ?? "" };
+          if (part.Annotations != null) {
+            string cites = part.Annotations!;
+            if (cites.Trim() != "[]") { text.CitationsJson = cites; }
+          }
+          words.Add(text);
+        } else if (part.Type == "refusal") {
+          words.Add(new LlmContentBlock { Kind = LlmBlockKind.Text, Text = part.Refusal ?? "" });
+        }
+      }
+    }
+    return words;
+  }
+
+  /// How the answer stopped: for the app's tools when it called one, at the bound when OpenAI says it ran out of tokens.
+  LlmStopReason StoppedOn(ResponsesAnswer answer, List<LlmContentBlock> content) {
+    if (content.Any(b => b.Kind == LlmBlockKind.ToolUse)) { return LlmStopReason.ToolUse; }
+    if (answer.Status == "incomplete" && answer.IncompleteDetails != null && answer.IncompleteDetails!.Reason == "max_output_tokens") {
+      return LlmStopReason.MaxTokens;
+    }
+    return LlmStopReason.EndTurn;
+  }
+
+  /// The searches OpenAI ran, each priced from the book: one for every search item of the answer.
+  int Searches(List<LlmContentBlock> content) {
+    return content.Count(b => b.Kind == LlmBlockKind.ServerToolUse && b.ToolName == "web_search");
+  }
+
+  /// The prompt read from the cache, which the Responses API counts INSIDE `input_tokens`; never above it.
+  int CachedIn(ResponsesUsage? usage) {
+    if (usage == null || usage.InputTokensDetails == null) { return 0; }
+    var cached = usage.InputTokensDetails!.CachedTokens;
+    return cached < 0 || cached > usage.InputTokens ? 0 : cached;
+  }
+
+  /// The prompt written to the cache (gpt-5.6 and later), also INSIDE `input_tokens` on the Responses API — the
+  /// prompt-caching guide prices ordinary input as `input_tokens - cached_tokens - cache_write_tokens`; never more than
+  /// what is left of it.
+  int WrittenIn(ResponsesUsage? usage) {
+    if (usage == null || usage.InputTokensDetails == null) { return 0; }
+    var written = usage.InputTokensDetails!.CacheWriteTokens ?? 0;
+    var left = usage.InputTokens - CachedIn(usage);
+    if (written < 0) { return 0; }
+    return written > left ? left : written;
+  }
+
+  /// The prompt at the ordinary input rate: what is neither read from nor written to the cache.
+  int FreshInput(ResponsesUsage? usage) {
+    if (usage == null) { return 0; }
+    return usage.InputTokens - CachedIn(usage) - WrittenIn(usage);
+  }
+
+  // ── what goes back ────────────────────────────────────────────────────────────────────────────────────────────
+
+  /// The model's turn, item by item in the order it came: its words (each run of text one assistant message), its
+  /// reasoning and its searches as OpenAI made them, its calls of the app's tools. A search's result is the search's own
+  /// item, so it adds nothing — but it must follow its search in the same turn, and every search must have one: OpenAI
+  /// never leaves a search waiting.
+  void ModelItems(LlmMessage m, List<Json> all) {
+    var text = "";
+    List<string> searches = [];
+    foreach (var b in m.Content) {
+      if (b.Kind == LlmBlockKind.Text) { text = text + (b.Text ?? ""); continue; }
+      if (text != "") {
+        all.Add(Document(new { role = "assistant", content = text }));
+        text = "";
+      }
+      if (b.Kind == LlmBlockKind.ToolUse) {
+        all.Add(Document(new { type = "function_call", call_id = b.ToolUseId ?? "", name = b.ToolName ?? "", arguments = b.InputJson ?? "{}" }));
+      } else if (b.Kind == LlmBlockKind.Thinking || b.Kind == LlmBlockKind.ServerToolUse) {
+        all.Add(OpenAisOwn(b));
+        if (b.Kind == LlmBlockKind.ServerToolUse) { searches.Add(b.ToolUseId ?? ""); }
+      } else if (b.Kind == LlmBlockKind.ServerToolResult) {
+        if ((b.ToolName ?? "") != "web_search_tool_result" || !searches.Contains(b.ToolUseId ?? "")) { throw NotOpenAis(b); }
+        searches.Remove(b.ToolUseId ?? "");
+      }
+    }
+    if (text != "") { all.Add(Document(new { role = "assistant", content = text })); }
+    if (searches.Count > 0) {
+      throw new ArgumentException("A web search goes back to OpenAI with its result after it, as the answer handed it out, and "
+        + "this one has none: send back the blocks of the answer itself (`response.Content`). Nothing was sent.");
+    }
+  }
+
+  /// ⛔ AN ITEM OPENAI MADE, CHECKED BEFORE IT GOES BACK — the text the caller holds is never sent as it is. Only a
+  /// reasoning item (as `Thinking`) and a web search OpenAI ran (as `ServerToolUse`, named `web_search`, under the id the
+  /// Llm kit judged it by), each with only the keys OpenAI makes — at the top, in a reasoning summary's parts and in a
+  /// search's action. What goes out is rebuilt from what was read, so a key OpenAI would read and this check did not is
+  /// never sent. Anything else is refused (`ArgumentException`), and nothing is sent.
+  ///
+  /// SECURITY-INVARIANT(llm-provider-web-tools-are-held-to-the-orgs-policy): no item the app wrote reaches OpenAI as one
+  /// OpenAI made — no search it never ran, no action of the app's own — guarded by tests/websearch.test.osy
+  /// `a_web_search_call_the_app_made_is_refused_before_anything_is_sent`.
+  Json OpenAisOwn(LlmContentBlock b) {
+    if (b.ProviderJson == null) { throw NotOpenAis(b); }
+    var raw = b.ProviderJson!.Trim();
+    if (!raw.StartsWith("{")) { throw NotOpenAis(b); }
+    var members = JsonSerializer.Deserialize<Dictionary<string, Json>>(raw);
+    if (b.Kind == LlmBlockKind.Thinking) {
+      OnlyKeys(b, members, ["type", "id", "summary", "encrypted_content", "status"]);
+      if (members.ContainsKey("summary") && members["summary"] != null) {
+        string listed = members["summary"]!;
+        foreach (var part in JsonSerializer.Deserialize<List<Json>>(listed)) {
+          string partRaw = part;
+          OnlyKeys(b, JsonSerializer.Deserialize<Dictionary<string, Json>>(partRaw), ["type", "text"]);
+        }
+      }
+      var thought = JsonSerializer.Deserialize<ReasoningItem>(raw);
+      if (thought.Type != "reasoning" || (thought.Id ?? "") == "") { throw NotOpenAis(b); }
+      if (thought.Summary != null && thought.Summary!.Any(s => s.Type != "summary_text")) { throw NotOpenAis(b); }
+      return JsonSerializer.Serialize(thought, Unset());
+    }
+    OnlyKeys(b, members, ["type", "id", "status", "action"]);
+    if (members.ContainsKey("action") && members["action"] != null) {
+      string action = members["action"]!;
+      OnlyKeys(b, JsonSerializer.Deserialize<Dictionary<string, Json>>(action), ["type", "query", "queries", "url", "pattern"]);
+    }
+    var search = JsonSerializer.Deserialize<WebSearchCallItem>(raw);
+    if (search.Type != "web_search_call" || (b.ToolName ?? "") != "web_search") { throw NotOpenAis(b); }
+    if ((search.Id ?? "") == "" || (search.Id ?? "") != (b.ToolUseId ?? "")) { throw NotOpenAis(b); }
+    return JsonSerializer.Serialize(search, Unset());
+  }
+
+  /// Refuses an item holding a key OpenAI does not make there.
+  void OnlyKeys(LlmContentBlock b, Dictionary<string, Json> members, List<string> known) {
+    foreach (var key in members.Keys) {
+      if (!known.Contains(key)) { throw NotOpenAis(b); }
+    }
+  }
+
+  /// What was read is written again with only the keys this client reads, and none it read as absent.
+  JsonSerializerOptions Unset() { return new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull }; }
+
+  /// The refusal of a block that is not OpenAI's own as it made it.
+  ArgumentException NotOpenAis(LlmContentBlock b) {
+    return new ArgumentException($"A {b.Kind} block goes back to OpenAI only as OpenAI made it — its reasoning, or a web search it "
+      + "ran followed by its result, in the model's own turn — and this one is not: send back the blocks of the answer itself "
+      + "(`response.Content`). Nothing was sent.");
+  }
+}

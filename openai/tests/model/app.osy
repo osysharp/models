@@ -63,6 +63,38 @@ LlmResult AnswerFromThePantry() {
   return await Llm.Complete(request, new LlmCall());
 }
 
+/// A question the box looks up through OpenAI's web search: at most `uses` searches, held to `domains`, never reaching
+/// `blocked`.
+LlmRequest LookUp(string question, int uses, List<string> domains, List<string> blocked) {
+  var request = RequestOf(question, "You help somebody cook.");
+  request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebSearch, MaxUses = uses,
+                                              AllowedDomains = domains, BlockedDomains = blocked });
+  return request;
+}
+
+/// One turn of `request` on the box's model named `model`.
+LlmResult Turn(LlmRequest request, string model) { return await Llm.Complete(request, new LlmCall { Model = model }); }
+
+/// The same: its answer, or the type of what refused it.
+[SuppressWarning("observability-catch-without-log")]
+string TurnOrRefusal(LlmRequest request, string model) {
+  try { return (await Llm.Complete(request, new LlmCall { Model = model })).Text(); }
+  catch (Exception e) { return e.Type; }
+}
+
+/// One streamed turn on `model`: every event, the closing one last.
+List<LlmStreamEvent> StreamedTurn(LlmRequest request, string model) {
+  List<LlmStreamEvent> events = [];
+  await foreach (var e in Llm.Stream(request, new LlmCall { Model = model })) { events.Add(e); }
+  return events;
+}
+
+/// The model's answer goes into the conversation as its turn, exactly as it came, and the cook asks on.
+void AskOn(LlmRequest request, List<LlmContentBlock> answer, string question) {
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = answer });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = question } ] });
+}
+
 /// A recipe read off a PDF by o3-mini, which reads no file: what it was refused.
 [SuppressWarning("observability-catch-without-log")]
 string ReadRecipeFileOnO3Mini() {

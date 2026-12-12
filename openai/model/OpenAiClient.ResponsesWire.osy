@@ -1,0 +1,117 @@
+namespace Osysharp.Models.OpenAi;
+
+/// The Responses API on the wire. Its names are snake_case, so each field says its own external name.
+public partial class OpenAiClient {
+  /// What goes UP. Every nullable member is one OpenAI must not see when it does not apply.
+  public class ResponsesRequest {
+    [ExternalName("model")] public string Model = "";
+    /// The system prompt. Absent when there is none.
+    [ExternalName("instructions")] public string? Instructions;
+    [ExternalName("input")] public List<Json> Input = [];
+    /// The app's tools and the search. Absent when there are none: OpenAI refuses `"tools": []`.
+    [ExternalName("tools")] public List<Json>? Tools;
+    [ExternalName("tool_choice")] public Json? ToolChoice;
+    [ExternalName("max_output_tokens")] public int MaxOutputTokens = 4096;
+    /// The most calls of OpenAI's own tools in the response: the uses held for them.
+    [ExternalName("max_tool_calls")] public int? MaxToolCalls;
+    [ExternalName("temperature")] public decimal? Temperature;
+    [ExternalName("top_p")] public decimal? TopP;
+    /// The answer's shape (`format`), when the request asks for a document of a schema.
+    [ExternalName("text")] public Json? Text;
+    /// `reasoning.encrypted_content` on a model that reasons: its reasoning sealed, to go back on a request not stored.
+    [ExternalName("include")] public List<string>? Include;
+    [ExternalName("stream")] public bool? Stream;
+    [ExternalName("prompt_cache_key")] public string? PromptCacheKey;
+    /// ⛔ ALWAYS false: OpenAI keeps a response unless told not to, and the whole conversation is sent every time.
+    [ExternalName("store")] public bool Store = false;
+  }
+
+  /// A whole answer — or, in a stream, the one `response.completed` carries.
+  public class ResponsesAnswer {
+    [ExternalName("status")] public string? Status;
+    /// Each item as it came: read by its type (`BlocksOf`), and kept whole for what goes back.
+    [ExternalName("output")] public List<Json> Output = [];
+    [ExternalName("usage")] public ResponsesUsage? Usage;
+    [ExternalName("incomplete_details")] public OpenAiClient.IncompleteDetails? IncompleteDetails;
+  }
+
+  public class IncompleteDetails {
+    [ExternalName("reason")] public string? Reason;
+  }
+
+  /// ⚠ `input_tokens` holds the cached prompt and the prompt written to the cache: see `OpenAiClient.FreshInput`.
+  public class ResponsesUsage {
+    [ExternalName("input_tokens")] public int InputTokens;
+    [ExternalName("output_tokens")] public int OutputTokens;
+    [ExternalName("input_tokens_details")] public InputTokensDetails? InputTokensDetails;
+  }
+
+  public class InputTokensDetails {
+    [ExternalName("cached_tokens")] public int CachedTokens;
+    [ExternalName("cache_write_tokens")] public int? CacheWriteTokens;
+  }
+
+  /// One output item, read for what the caller is handed. One class for every type, as one position in the envelope.
+  public class OutputItem {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("id")] public string? Id;
+    /// `function_call`: the id its result answers.
+    [ExternalName("call_id")] public string? CallId;
+    [ExternalName("name")] public string? Name;
+    /// `function_call`: JSON TEXT, as on Chat Completions.
+    [ExternalName("arguments")] public string? Arguments;
+    [ExternalName("summary")] public List<SummaryPart>? Summary;
+    [ExternalName("content")] public List<OutputContent>? Content;
+    /// `web_search_call`: what the search did.
+    [ExternalName("action")] public Json? Action;
+  }
+
+  public class SummaryPart {
+    [ExternalName("type")] public string Type = "summary_text";
+    [ExternalName("text")] public string Text = "";
+  }
+
+  public class OutputContent {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("text")] public string? Text;
+    [ExternalName("annotations")] public Json? Annotations;
+    [ExternalName("refusal")] public string? Refusal;
+  }
+
+  /// A reasoning item as it goes back: only these keys.
+  public class ReasoningItem {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("id")] public string? Id;
+    [ExternalName("summary")] public List<SummaryPart>? Summary;
+    /// ⛔ Sealed by OpenAI and checked by it: kept exactly.
+    [ExternalName("encrypted_content")] public string? EncryptedContent;
+    [ExternalName("status")] public string? Status;
+  }
+
+  /// A web search OpenAI ran, as it goes back: only these keys.
+  public class WebSearchCallItem {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("id")] public string? Id;
+    [ExternalName("status")] public string? Status;
+    [ExternalName("action")] public SearchAction? Action;
+  }
+
+  /// What a search did: a search (`query`), a page opened (`url`), a pattern found in it (`pattern`).
+  public class SearchAction {
+    [ExternalName("type")] public string? Type;
+    [ExternalName("query")] public string? Query;
+    [ExternalName("queries")] public List<string>? Queries;
+    [ExternalName("url")] public string? Url;
+    [ExternalName("pattern")] public string? Pattern;
+  }
+
+  /// One event of a streamed answer. Each type fills some of these.
+  public class ResponsesEvent {
+    [ExternalName("type")] public string Type = "";
+    [ExternalName("item")] public Json? Item;
+    [ExternalName("item_id")] public string? ItemId;
+    [ExternalName("delta")] public string? Delta;
+    [ExternalName("annotation")] public Json? Annotation;
+    [ExternalName("response")] public ResponsesAnswer? Response;
+  }
+}

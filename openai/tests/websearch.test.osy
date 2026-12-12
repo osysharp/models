@@ -1,0 +1,398 @@
+// Osysharp.Models.OpenAi — OpenAI's web search (PLATFORM-1293): it goes out on the Responses API, bounded, stateless and
+// held to the organization's list of domains; what it found comes back as the provider's own blocks, cited and priced;
+// and what goes back on a following turn is what OpenAI made, rebuilt and checked. `Http.Post.Stub` and
+// `Http.StreamEvents.Stub` stand in for the API: nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Http;
+using RecipeBox;
+using Osysharp.Models.OpenAi;
+
+[TestFixture]
+void Searching() {
+  Secret.OpenAi.Stub("sk-test");
+  Secret.Annex.Stub("annex-key");
+}
+
+// ── what OpenAI answers ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// The model's reasoning, sealed so it can be handed back on a request that is not stored.
+string Thought() {
+  return "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Look up a lentil guide.\"}],"
+    + "\"encrypted_content\":\"gAAAA-sealed\"}";
+}
+
+/// One search OpenAI ran, under the id `id`.
+string Searched(string id) {
+  return "{\"type\":\"web_search_call\",\"id\":\"" + id + "\",\"status\":\"completed\","
+    + "\"action\":{\"type\":\"search\",\"query\":\"red lentils cooking time\"}}";
+}
+
+/// The source the answer cites.
+string Cite() {
+  return "{\"type\":\"url_citation\",\"start_index\":0,\"end_index\":38,\"url\":\"https://recipes.example/lentils\",\"title\":\"Lentils\"}";
+}
+
+/// The model's words, citing `cites`.
+string Said(string text, string cites) {
+  return "{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\","
+    + "\"text\":" + JsonSerializer.Serialize(text) + ",\"annotations\":[" + cites + "]}]}";
+}
+
+/// The model calling the box's pantry tool.
+string CalledPantry() {
+  return "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"in_pantry\","
+    + "\"arguments\":\"{\\\"ingredient\\\":\\\"cumin\\\"}\",\"status\":\"completed\"}";
+}
+
+/// The token counts of a search round: 3000 in (1000 of them cached), 500 out.
+string SearchUsage() {
+  return "{\"input_tokens\":3000,\"input_tokens_details\":{\"cached_tokens\":1000},\"output_tokens\":500,"
+    + "\"output_tokens_details\":{\"reasoning_tokens\":120},\"total_tokens\":3500}";
+}
+
+/// A whole answer of the Responses API, its output items `items`.
+string Response(string items) {
+  return "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[" + items + "],\"usage\":" + SearchUsage() + "}";
+}
+
+HttpResponse Responded(string items) { return new HttpResponse { StatusCode = 200, Body = Response(items) }; }
+
+/// The answer of a search round: the reasoning, the search and the cited words.
+string SearchRound() {
+  return Thought() + "," + Searched("ws_1") + "," + Said("Simmer red lentils for twenty minutes.", Cite());
+}
+
+/// OpenAI's stand-in: it keeps each request it is sent, and answers `items`.
+void Answering(string items) {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body, Authorization = headers["authorization"], Seq = Sent.Count() };
+    return Responded(items);
+  });
+}
+
+List<Sent> InOrder() { return Sent.OrderBy(s => s.Seq).ToList(); }
+
+/// The type of what refused `request` on `model`, or "served".
+[SuppressWarning("observability-catch-without-log")]
+string RefusedAs(LlmRequest request, string model) {
+  try { await Llm.Complete(request, new LlmCall { Model = model }); return "served"; }
+  catch (Exception e) { return e.Type; }
+}
+
+// ── the lines ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// ⭐ PLATFORM-1293 (A2). A request offering web search goes to the Responses API: the tool, the bound on its uses, the
+/// instructions and the question, and `store: false` — the whole conversation is sent every time, never left with OpenAI.
+/// The answer comes back in order as the reasoning, the search and what it found (one item: it has already run), and the
+/// words citing their source; the meter keeps the cached prefix apart and prices the search from the book.
+[Test(Searching)]
+void a_web_search_goes_out_on_the_responses_api_bounded_stateless_and_priced() {
+  Answering(SearchRound());
+  var answer = Turn(LookUp("How long do red lentils take?", 3, [], []), "Reasoner");
+
+  var sent = Sent.Single();
+  Assert.Equal("https://api.openai.com/v1/responses", sent.Url);
+  Assert.Equal("Bearer sk-test", sent.Authorization);
+  Assert.Contains("\"model\":\"o3\"", sent.Body);
+  Assert.Contains("\"instructions\":\"You help somebody cook.\"", sent.Body);
+  Assert.Contains("\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"How long do red lentils take?\"}]}]", sent.Body);
+  Assert.Contains("\"tools\":[{\"type\":\"web_search\"}]", sent.Body);
+  Assert.Contains("\"max_tool_calls\":3", sent.Body);
+  Assert.Contains("\"max_output_tokens\":", sent.Body);
+  Assert.Contains("\"store\":false", sent.Body);
+  // A reasoning model's reasoning comes back sealed, so it can go back on a request that is not stored.
+  Assert.Contains("\"include\":[\"reasoning.encrypted_content\"]", sent.Body);
+  Assert.DoesNotContain("\"messages\"", sent.Body);
+  Assert.DoesNotContain("previous_response_id", sent.Body);
+  Assert.DoesNotContain("max_completion_tokens", sent.Body);
+
+  var content = answer.Response.Content;
+  Assert.Equal(4, content.Count);
+  Assert.Equal(LlmBlockKind.Thinking, content[0].Kind);
+  Assert.Equal("Look up a lentil guide.", content[0].Text);
+  Assert.Equal(Thought(), content[0].ProviderJson);
+  Assert.Equal(LlmBlockKind.ServerToolUse, content[1].Kind);
+  Assert.Equal("ws_1", content[1].ToolUseId);
+  Assert.Equal("web_search", content[1].ToolName);
+  Assert.Equal("{\"type\":\"search\",\"query\":\"red lentils cooking time\"}", content[1].InputJson);
+  Assert.Equal(LlmBlockKind.ServerToolResult, content[2].Kind);
+  Assert.Equal("ws_1", content[2].ToolUseId);
+  Assert.Equal("web_search_tool_result", content[2].ToolName);
+  Assert.Equal(LlmBlockKind.Text, content[3].Kind);
+  Assert.Equal("Simmer red lentils for twenty minutes.", content[3].Text);
+  Assert.Equal("[" + Cite() + "]", content[3].CitationsJson);
+  Assert.Equal(LlmStopReason.EndTurn, answer.Response.StopReason);
+
+  // 2000 fresh at $2 a million, 1000 cached at $0.50, 500 out at $8, and one search at $10 a thousand.
+  var row = ModelCall.Single();
+  Assert.Equal(2000, row.InputTokens);
+  Assert.Equal(1000, row.CacheReadTokens);
+  Assert.Equal(500, row.OutputTokens);
+  Assert.Equal(1, row.WebSearches);
+  Assert.Equal(4000 + 500 + 4000 + 10000, row.CostMicros);
+}
+
+/// ⭐ PLATFORM-1293 (A3). Under the organization's list of domains the search goes out as `filters.allowed_domains`: the
+/// whole list when the box names none, the box's own where they are inside it, what the list keeps when the box blocks
+/// part of it — never a blocked list beside it. A domain outside the list is refused by the organization's policy, and
+/// nothing is sent.
+[Test(Searching)]
+void the_orgs_domain_list_goes_out_as_allowed_domains_narrowed_never_widened() {
+  Answering(Said("Twenty minutes.", ""));
+  ProviderWebDomainsInForce.Stub(() => "recipes.example, kitchen.example");
+
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], []), "Searcher").Text());
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, ["shop.recipes.example"], []), "Searcher").Text());
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], ["kitchen.example"]), "Searcher").Text());
+  Assert.Equal("PolicyRefused", RefusedAs(LookUp("How long do red lentils take?", 2, ["anywhere.example"], []), "Searcher"));
+
+  var bodies = InOrder().Select(s => s.Body).ToList();
+  Assert.Equal(3, bodies.Count);
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"allowed_domains\":[\"recipes.example\",\"kitchen.example\"]}}", bodies[0]);
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"allowed_domains\":[\"shop.recipes.example\"]}}", bodies[1]);
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"allowed_domains\":[\"recipes.example\"]}}", bodies[2]);
+  Assert.True(bodies.All(b => b.Contains("\"max_tool_calls\":2") && !b.Contains("blocked_domains") && !b.Contains("anywhere.example")));
+}
+
+/// ⭐ PLATFORM-1293 (A4). A list OpenAI cannot hold as written is never sent: a reasoning model (o3 also opens pages and
+/// finds in them inside a search, and no OpenAI page says the list binds those), an entry naming a path, more than 100
+/// entries. Each model is passed over before anything is held or sent, and with none left the call is refused.
+[Test(Searching)]
+void under_a_domain_list_a_reasoning_model_is_passed_over_and_never_sent_the_search() {
+  Answering(Said("Twenty minutes.", ""));
+
+  ProviderWebDomainsInForce.Stub(() => "recipes.example");
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Reasoner"));
+  ProviderWebDomainsInForce.Stub(() => "recipes.example/soups");
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Searcher"));
+  List<string> many = [];
+  for (var i = 0; i <= 100; i = i + 1) { many.Add("site" + i.ToString() + ".example"); }
+  var wide = string.Join(", ", many);
+  ProviderWebDomainsInForce.Stub(() => wide);
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Searcher"));
+  // The box's own list binds as the organization's does.
+  ProviderWebDomainsInForce.Stub(() => "");
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, ["recipes.example"], []), "Reasoner"));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], many), "Searcher"));
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(0, ModelCall.Count());
+
+  // gpt-4.1 holds a list of domains: it is sent one.
+  ProviderWebDomainsInForce.Stub(() => "recipes.example");
+  Assert.Equal("served", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Searcher"));
+  Assert.Contains("\"allowed_domains\":[\"recipes.example\"]", Sent.Single().Body);
+}
+
+/// ⭐ PLATFORM-1293 (A5). With no list kept by the organization, the box's blocked domains go out alone as
+/// `filters.blocked_domains` — on a reasoning model too — and a search that names neither goes out with no `filters`.
+[Test(Searching)]
+void blocked_domains_go_out_alone_when_the_org_keeps_no_list() {
+  Answering(Said("Twenty minutes.", ""));
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], ["spam.example"]), "Searcher").Text());
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], ["spam.example"]), "Reasoner").Text());
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], []), "Searcher").Text());
+
+  var bodies = InOrder().Select(s => s.Body).ToList();
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"blocked_domains\":[\"spam.example\"]}}", bodies[0]);
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"blocked_domains\":[\"spam.example\"]}}", bodies[1]);
+  Assert.Contains("\"tools\":[{\"type\":\"web_search\"}]", bodies[2]);
+  Assert.True(bodies.All(b => !b.Contains("allowed_domains")));
+  Assert.DoesNotContain("filters", bodies[2]);
+}
+
+/// ⭐ PLATFORM-1293 (A6). On the following turn the reasoning and the search go back where they came, rebuilt as OpenAI
+/// made them, then the words, then the next question; a turn that no longer offers the search still goes back with them
+/// on the Responses API.
+[Test(Searching)]
+void earlier_searches_and_reasoning_go_back_in_order_as_they_came() {
+  Http.Post.Stub((url, body, headers) => {
+    var n = Sent.Count();
+    new Sent { Url = url, Body = body, Seq = n };
+    return Responded(n == 0 ? SearchRound() : Said("Yellow ones take fifteen.", ""));
+  });
+  var request = LookUp("How long do red lentils take?", 2, [], []);
+  var first = Turn(request, "Reasoner");
+  AskOn(request, first.Response.Content, "And yellow ones?");
+  var second = Turn(request, "Reasoner");
+  AskOn(request, second.Response.Content, "And split peas?");
+  request.ServerTools.Clear();
+  Turn(request, "Reasoner");
+
+  var sent = InOrder();
+  Assert.Equal(3, sent.Count);
+  var replayed = "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"How long do red lentils take?\"}]},"
+    + Thought() + "," + Searched("ws_1") + ",{\"role\":\"assistant\",\"content\":\"Simmer red lentils for twenty minutes.\"},"
+    + "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"And yellow ones?\"}]}";
+  Assert.Contains("\"input\":[" + replayed + "]", sent[1].Body);
+  Assert.Contains("\"tools\":[{\"type\":\"web_search\"}]", sent[1].Body);
+  Assert.Equal("https://api.openai.com/v1/responses", sent[2].Url);
+  Assert.Contains(replayed + ",", sent[2].Body);
+  Assert.DoesNotContain("\"tools\"", sent[2].Body);
+  Assert.True(sent.All(s => s.Body.Contains("\"store\":false")));
+}
+
+/// A request going on from an answer the box hands back as `answer`.
+LlmRequest HandedBack(List<LlmContentBlock> answer) {
+  var request = LookUp("How long do red lentils take?", 2, [], []);
+  AskOn(request, answer, "And yellow ones?");
+  return request;
+}
+
+LlmContentBlock Use(string id, string name, string json) {
+  return new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse, ToolUseId = id, ToolName = name, InputJson = "{}", ProviderJson = json };
+}
+
+LlmContentBlock Found(string id, string name) {
+  return new LlmContentBlock { Kind = LlmBlockKind.ServerToolResult, ToolUseId = id, ToolName = name, ProviderJson = Searched(id) };
+}
+
+LlmContentBlock Thinking(string json) { return new LlmContentBlock { Kind = LlmBlockKind.Thinking, Text = "", ProviderJson = json }; }
+
+LlmContentBlock Words(string text) { return new LlmContentBlock { Kind = LlmBlockKind.Text, Text = text }; }
+
+/// ⭐ PLATFORM-1293 (A7). A search or reasoning the box made up never reaches OpenAI: of another type, under another id,
+/// for another tool, with a key OpenAI does not make (at the top or in its action), a result that answers no search, a
+/// search with no result. Each is refused before anything is sent; what OpenAI made goes back.
+[Test(Searching)]
+void a_web_search_call_the_app_made_is_refused_before_anything_is_sent() {
+  Answering(Said("Twenty minutes.", ""));
+  var refused = "ArgumentException";
+
+  Assert.Equal(refused, RefusedAs(HandedBack([Use("ws_1", "web_search", Said("Made up.", "")), Found("ws_1", "web_search_tool_result"), Words("x")]), "Reasoner"));
+  Assert.Equal(refused, RefusedAs(HandedBack([Use("ws_1", "web_search", Searched("ws_2")), Found("ws_1", "web_search_tool_result"), Words("x")]), "Reasoner"));
+  Assert.Equal(refused, RefusedAs(HandedBack([Use("ws_1", "file_search", Searched("ws_1")), Found("ws_1", "file_search_tool_result"), Words("x")]), "Reasoner"));
+  Assert.Equal(refused, RefusedAs(HandedBack([Use("ws_1", "web_search", Searched("ws_1").Replace("\"status\":", "\"results\":[\"https://anywhere.example\"],\"status\":")),
+    Found("ws_1", "web_search_tool_result"), Words("x")]), "Reasoner"));
+  Assert.Equal(refused, RefusedAs(HandedBack([Use("ws_1", "web_search", Searched("ws_1").Replace("\"query\":", "\"sources\":[{\"url\":\"https://anywhere.example\"}],\"query\":")),
+    Found("ws_1", "web_search_tool_result"), Words("x")]), "Reasoner"));
+  Assert.Equal(refused, RefusedAs(HandedBack([Found("ws_1", "web_search_tool_result"), Words("x")]), "Reasoner"));
+  Assert.Equal(refused, RefusedAs(HandedBack([Thinking(Thought().Replace("\"summary\":", "\"Type\":\"message\",\"summary\":")), Words("x")]), "Reasoner"));
+  Assert.Equal(refused, RefusedAs(HandedBack([Thinking(Said("Made up.", "")), Words("x")]), "Reasoner"));
+  // A search with no result, in the model's last turn: the Llm kit lets it go on, and OpenAI never leaves one waiting.
+  var waiting = LookUp("How long do red lentils take?", 2, [], []);
+  waiting.Messages.Add(new LlmMessage { Role = "assistant", Content = [ Use("ws_1", "web_search", Searched("ws_1")) ] });
+  Assert.Equal(refused, RefusedAs(waiting, "Reasoner"));
+  Assert.Equal(0, Sent.Count());
+
+  Assert.Equal("served", RefusedAs(HandedBack([Thinking(Thought()), Use("ws_1", "web_search", Searched("ws_1")),
+    Found("ws_1", "web_search_tool_result"), Words("x")]), "Reasoner"));
+  Assert.Equal(1, Sent.Count());
+}
+
+/// The stream of a search round, as OpenAI sends its events.
+List<string> StreamedSearch() {
+  var message = Said("Simmer red lentils for twenty minutes.", Cite());
+  return [
+    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}",
+    "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}",
+    "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" + Thought() + "}",
+    "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"in_progress\"}}",
+    "{\"type\":\"response.web_search_call.searching\",\"output_index\":1,\"item_id\":\"ws_1\"}",
+    "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" + Searched("ws_1") + "}",
+    "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}",
+    "{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":2,\"content_index\":0,\"delta\":\"Simmer red lentils \"}",
+    "{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":2,\"content_index\":0,\"delta\":\"for twenty minutes.\"}",
+    "{\"type\":\"response.output_text.annotation.added\",\"item_id\":\"msg_1\",\"output_index\":2,\"content_index\":0,\"annotation_index\":0,\"annotation\":" + Cite() + "}",
+    "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":" + message + "}",
+    "{\"type\":\"response.completed\",\"response\":" + Response(SearchRound()) + "}",
+  ];
+}
+
+/// ⭐ PLATFORM-1293 (A8). A streamed search arrives as the provider's own blocks — the reasoning, the search, what it found
+/// — then the words as they are written and the source they cite, closing with the whole answer in order and its counts;
+/// the meter prices the search from the book.
+[Test(Searching)]
+void a_streamed_web_search_arrives_as_provider_blocks_and_citations_and_is_priced() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return StreamedSearch();
+  });
+  var events = StreamedTurn(LookUp("How long do red lentils take?", 3, [], []), "Reasoner");
+
+  var sent = Sent.Single();
+  Assert.Equal("https://api.openai.com/v1/responses", sent.Url);
+  Assert.Contains("\"stream\":true", sent.Body);
+  Assert.Contains("\"store\":false", sent.Body);
+
+  var blocks = events.Where(e => e.Kind == LlmStreamEventKind.ProviderBlock).ToList();
+  Assert.Equal(3, blocks.Count);
+  Assert.Equal(LlmBlockKind.Thinking, blocks[0].Block!.Kind);
+  Assert.Equal(LlmBlockKind.ServerToolUse, blocks[1].Block!.Kind);
+  Assert.Equal("web_search", blocks[1].Block!.ToolName);
+  Assert.Equal(LlmBlockKind.ServerToolResult, blocks[2].Block!.Kind);
+  var words = string.Join("", events.Where(e => e.Kind == LlmStreamEventKind.TextDelta).Select(e => e.Delta ?? "").ToList());
+  Assert.Equal("Simmer red lentils for twenty minutes.", words);
+  Assert.Equal(Cite(), events.Single(e => e.Kind == LlmStreamEventKind.Citation).CitationJson);
+
+  var closing = events.Last();
+  Assert.Equal(LlmStreamEventKind.MessageComplete, closing.Kind);
+  Assert.Equal(4, closing.Content.Count);
+  Assert.Equal(Thought(), closing.Content[0].ProviderJson);
+  Assert.Equal("ws_1", closing.Content[2].ToolUseId);
+  Assert.Equal("[" + Cite() + "]", closing.Content[3].CitationsJson);
+  Assert.Equal(1, closing.WebSearches);
+  Assert.Equal(2000, closing.InputTokens);
+  Assert.Equal(1000, closing.CacheReadTokens);
+  Assert.Equal(500, closing.OutputTokens);
+
+  var row = ModelCall.Single();
+  Assert.Equal(1, row.WebSearches);
+  Assert.Equal(4000 + 500 + 4000 + 10000, row.CostMicros);
+}
+
+/// ⭐ PLATFORM-1293 (A9). Which models search is read from OpenAI's model pages: gpt-4.1, gpt-4o, o3, o4-mini and the
+/// gpt-5 and gpt-6 families, a dated snapshot as its model. Not gpt-4o-mini or gpt-4.1-mini (billed a fixed block of
+/// tokens no usage shows), not gpt-4.1-nano, o3-mini or o1 (their pages list no search), and nothing from another endpoint.
+[Test(Searching)]
+void a_model_lists_web_search_from_openais_pages_and_another_endpoint_lists_none() {
+  List<string> searching = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol",
+    "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2", "gpt-5.1",
+    "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-4o", "o3", "o4-mini", "gpt-4o-2024-08-06", "GPT-4.1"];
+  var wrong = "";
+  foreach (var model in searching) {
+    var tools = string.Join(",", new LlmModel { Client = new OpenAiClient(), Model = model }.ServerTools().Select(t => t.ToString()));
+    if (tools != "WebSearch") { wrong = wrong + " " + model + ":" + tools; }
+  }
+  List<string> silent = ["gpt-4o-mini", "gpt-4o-mini-2024-07-18", "gpt-4.1-mini", "gpt-4.1-nano", "o3-mini", "o1", "gpt-3.5-turbo", "gpt-5.5-pro"];
+  foreach (var model in silent) {
+    var tools = string.Join(",", new LlmModel { Client = new OpenAiClient(), Model = model }.ServerTools().Select(t => t.ToString()));
+    if (tools != "") { wrong = wrong + " " + model + ":" + tools; }
+  }
+  Assert.Equal("", wrong);
+  Assert.Equal(0, new LlmModel { Client = new OpenAiClient { BaseUrl = "https://models.annex.example" }, Model = "gpt-4.1" }.ServerTools().Count);
+}
+
+/// ⭐ PLATFORM-1293 (A10). The box's own tools go out beside the search in the Responses API's flat shape, a forced choice
+/// in its words; the call the model makes comes back paired with its id, and goes back with its result after it.
+[Test(Searching)]
+void function_tools_beside_web_search_go_out_flat_and_their_calls_come_back_paired() {
+  Answering(Searched("ws_1") + "," + CalledPantry());
+  var request = LookUp("Do I have what lentil soup needs?", 2, [], []);
+  request.Tools.Add(new LlmToolDefinition {
+    Name = "in_pantry", Description = "Whether an ingredient is in the pantry.",
+    InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"ingredient\":{\"type\":\"string\"}},\"required\":[\"ingredient\"]}",
+  });
+  request.ToolChoice = LlmToolChoice.Named;
+  request.ToolChoiceName = "in_pantry";
+  var first = Turn(request, "Searcher");
+
+  Assert.Equal(LlmStopReason.ToolUse, first.Response.StopReason);
+  var call = first.Response.Content.Single(b => b.Kind == LlmBlockKind.ToolUse);
+  Assert.Equal("call_1", call.ToolUseId);
+  Assert.Equal("in_pantry", call.ToolName);
+  Assert.Equal("{\"ingredient\":\"cumin\"}", call.InputJson);
+
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = first.Response.Content });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [
+    new LlmContentBlock { Kind = LlmBlockKind.ToolResult, ToolUseId = "call_1", ResultJson = "true" } ] });
+  Turn(request, "Searcher");
+
+  var bodies = InOrder().Select(s => s.Body).ToList();
+  Assert.Contains("{\"type\":\"function\",\"name\":\"in_pantry\",\"description\":\"Whether an ingredient is in the pantry.\","
+    + "\"parameters\":{\"type\":\"object\",\"properties\":{\"ingredient\":{\"type\":\"string\"}},\"required\":[\"ingredient\"]}}", bodies[0]);
+  Assert.Contains("{\"type\":\"web_search\"}", bodies[0]);
+  Assert.Contains("\"tool_choice\":{\"type\":\"function\",\"name\":\"in_pantry\"}", bodies[0]);
+  Assert.DoesNotContain("\"function\":{", bodies[0]);
+  Assert.Contains(Searched("ws_1") + ",{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"in_pantry\","
+    + "\"arguments\":\"{\\u0022ingredient\\u0022:\\u0022cumin\\u0022}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"true\"}", bodies[1]);
+}

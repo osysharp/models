@@ -1,0 +1,97 @@
+namespace Osysharp.Models.OpenAi;
+
+using Osysharp.Llm;
+
+/// How OpenAI caches a prompt: the routing key a request carries, and what a model's cache costs.
+public partial class OpenAiClient {
+  /// ⭐ THE CACHE'S ROUTING KEY (`prompt_cache_key`): 32 hex characters of the SHA-256 of the model and the request's stable
+  /// prefix — its tools, its system prompt and its messages up to the last `Shared` or `Session` one. So every turn of one
+  /// session shares one key, and what a turn adds (`Turn`) never changes it; requests with the same instructions share
+  /// one ("Keep related requests on the same `prompt_cache_key`"). Null — nothing sent — when the request holds nothing
+  /// that is reused.
+  string? PromptCacheKey(LlmRequest request) {
+    var prefix = request.Model;
+    var reused = false;
+    if (request.Tools.Count > 0 && request.ToolsStability != LlmCacheStability.Turn) {
+      reused = true;
+      foreach (var t in request.Tools) { prefix = prefix + "\n" + t.Name + "\n" + t.Description + "\n" + t.InputSchemaJson; }
+    }
+    if (request.SystemSegments.Count > 0) {
+      foreach (var segment in request.SystemSegments) {
+        if (segment.Stability != LlmCacheStability.Turn && segment.Content != "") {
+          reused = true;
+          prefix = prefix + "\n" + segment.Content;
+        }
+      }
+    } else if ((request.SystemPrompt ?? "") != "") {
+      reused = true;
+      prefix = prefix + "\n" + request.SystemPrompt!;
+    }
+    var last = -1;
+    var at = 0;
+    foreach (var m in request.Messages) {
+      if (m.Stability != LlmCacheStability.Turn) { last = at; }
+      at = at + 1;
+    }
+    at = 0;
+    foreach (var m in request.Messages) {
+      if (at <= last) {
+        reused = true;
+        prefix = prefix + "\n" + m.Role + ":" + JsonSerializer.Serialize(m.Content);
+      }
+      at = at + 1;
+    }
+    if (!reused) { return null; }
+    return Crypto.Sha256Hex(prefix).Substring(0, 32);
+  }
+
+  /// ⭐ HOW OPENAI CACHES A MODEL (`LlmModel.Caching()`): automatic (OpenAI caches the prompt's prefix itself), with the
+  /// read and write factors of OpenAI's own price list (developers.openai.com/api/docs/pricing, standard tier, read
+  /// 2026-11-30) — a model is named there or it is `None`, never guessed from its family:
+  ///   - a read at 0.05 and a 30-minute write at 1.25 times `Input`: gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-sol, gpt-6.1-terra;
+  ///   - a read at 0.1 and a 30-minute write at 1.25: gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra,
+  ///     gpt-5.6-luna (30 minutes — the only lifetime Chat Completions takes, refreshed by every read);
+  ///   - a read at 0.1 and no charge to write: gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.2, gpt-5.1, gpt-5,
+  ///     gpt-5-mini, gpt-5-nano;
+  ///   - a read at 0.25, no charge to write: gpt-4.1, gpt-4.1-mini, o3; at 0.5: gpt-4o, gpt-4o-mini.
+  /// A dated snapshot (`gpt-4o-2024-08-06`) answers as its model. Anything else — a model the list does not name (o1,
+  /// o3-mini, o4-mini, the -pro models, a newer one) — and a client pointed at another endpoint (`BaseUrl`): `None`, priced
+  /// and reserved at the conservative rates, so a call is never settled or held below what may be billed.
+  /// Wherever writes may be billed (the 1.25 models, and `None`) a write is settled beside the prompt (`Written`), so the
+  /// declaration says `WritesBesidePrompt` and the prompt is held at input plus the write. The free-write models report
+  /// no writes.
+  public LlmCaching CachingOf(string model) {
+    if (!ServesOpenAisOwn()) { return Undeclared(); }
+    var name = Regex.Replace(model.Trim().ToLower(), "-[0-9]{4}-[0-9]{2}-[0-9]{2}$", "");
+    if (name == "gpt-6.2-astra" || name == "gpt-6.2-sol" || name == "gpt-6.1-sol" || name == "gpt-6.1-terra") {
+      return WritesHalfHour(0.05m);
+    }
+    if (name == "gpt-6-astra" || name == "gpt-6-sol" || name == "gpt-6-luna"
+        || name == "gpt-5.6-sol" || name == "gpt-5.6-terra" || name == "gpt-5.6-luna") {
+      return WritesHalfHour(0.1m);
+    }
+    if (name == "gpt-5.5" || name == "gpt-5.4" || name == "gpt-5.4-mini" || name == "gpt-5.4-nano" || name == "gpt-5.2"
+        || name == "gpt-5.1" || name == "gpt-5" || name == "gpt-5-mini" || name == "gpt-5-nano") {
+      return WritesFree(0.1m);
+    }
+    if (name == "gpt-4.1" || name == "gpt-4.1-mini" || name == "o3") { return WritesFree(0.25m); }
+    if (name == "gpt-4o" || name == "gpt-4o-mini") { return WritesFree(0.5m); }
+    return Undeclared();
+  }
+
+  /// `None`: nothing declared of the cache — but a write it reports is still settled beside the prompt.
+  LlmCaching Undeclared() { return new LlmCaching { WritesBesidePrompt = true }; }
+
+  /// Automatic, a write lasting 30 minutes at 1.25 times `Input`, reads at `read`.
+  /// Its writes are settled beside the prompt (`Written`), so it is reserved at input plus the write.
+  LlmCaching WritesHalfHour(decimal read) {
+    return new LlmCaching { Kind = LlmCacheKind.Automatic, MinimumTokens = 1024, ReadFactor = read, WritesBesidePrompt = true,
+      Lifetimes = [ new LlmCacheTerm { Minutes = 30, WriteFactor = 1.25m } ] };
+  }
+
+  /// Automatic, a write charged nothing more than `Input` (in memory, or kept up to 24 hours), reads at `read`.
+  LlmCaching WritesFree(decimal read) {
+    return new LlmCaching { Kind = LlmCacheKind.Automatic, MinimumTokens = 1024, ReadFactor = read,
+      Lifetimes = [ new LlmCacheTerm { Minutes = 5, WriteFactor = 1 }, new LlmCacheTerm { Minutes = 1440, WriteFactor = 1 } ] };
+  }
+}

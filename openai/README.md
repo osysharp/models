@@ -87,10 +87,25 @@ names a host, and a package granted nothing reaches nothing.
 
 ## What it does, and what it deliberately does not
 
-- **No effort, no web tools.** A model of this kit takes no effort (`LlmModel.Efforts()` is empty) and runs none of
-  OpenAI's own web tools (`LlmModel.ServerTools()` is empty). A request's `Effort` is not sent, and the meter row keeps
-  what the call asked (`ModelCall.Effort`); a request offering web search or web fetch is refused before anything is
-  held, sent or metered.
+- **No effort.** A model of this kit takes no effort (`LlmModel.Efforts()` is empty). A request's `Effort` is not sent,
+  and the meter row keeps what the call asked (`ModelCall.Effort`).
+- **Web search, on the Responses API.** A model whose page on OpenAI's site lists web search runs it
+  (`LlmModel.ServerTools()` is `[WebSearch]`): gpt-4.1, gpt-4o, o3, o4-mini and the gpt-5 and gpt-6 families, a dated
+  snapshot as its model. Not gpt-4o-mini or gpt-4.1-mini (OpenAI bills each search there a fixed block of tokens no usage
+  reports), not gpt-4.1-nano, o3-mini or o1, and nothing from another endpoint (`BaseUrl`). OpenAI has no web fetch.
+  A request offering search, or going on from an answer holding OpenAI's own blocks, goes to `POST /v1/responses`; every
+  other request stays on Chat Completions, unchanged.
+  - It goes out as the `web_search` tool with `max_tool_calls` set to the uses held for it, and `store: false` always —
+    the whole conversation is sent every time, never left with OpenAI.
+  - The organization's list of domains goes out as `filters.allowed_domains` (narrowed by the app's own, never widened);
+    the app's blocked domains go out alone as `filters.blocked_domains` when there is no list. A list OpenAI cannot hold
+    as written — more than 100 entries, an entry with a path, a list of domains to keep to on any model but gpt-4o and
+    gpt-4.1 (a reasoning model also opens pages inside a search, and no OpenAI page says the list binds those) — is never
+    sent: the model is passed over before anything is held or sent (`LlmModel.SendsServerTools`).
+  - The answer comes back as the model's reasoning (`Thinking`), each search (`ServerToolUse` and, as it has already run,
+    its `ServerToolResult`) and its words with the sources they cite (`CitationsJson`); each search is metered at the
+    price book's `WebSearch`. Sent back on the next turn, OpenAI's own items are checked and rebuilt from the keys OpenAI
+    makes; one the app made up is refused before anything is sent. Web fetch is refused on every model.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
   `Llm.Decide<T>` set), it goes out as `response_format` of type `json_schema` with `strict: false`. Strict mode
   demands every property be `required`, and a schema written from a type leaves a nullable member out of `required`,
@@ -218,38 +233,29 @@ From [`tests/openai.test.osy`](tests/openai.test.osy).
 ```osy
 using Osysharp.Llm;
 using Osysharp.Http;
-using Osysharp.Models.OpenAi;
 using RecipeBox;
+using Osysharp.Models.OpenAi;
 
-[Test(CacheKeys)]
-void caching_by_model_from_the_price_list() {
-  var openai = "https://api.openai.com";
-  var sol = CachingOf("gpt-5.6-sol", openai);
-  Assert.Equal(LlmCacheKind.Automatic, sol.Kind);
-  Assert.Equal(1, sol.Lifetimes.Count);
-  Assert.Equal(30, sol.Lifetimes[0].Minutes);
-  Assert.Equal(1.25m, sol.Lifetimes[0].WriteFactor);
-  Assert.Equal(1024, sol.MinimumTokens);
-  Assert.Equal(0.1m, sol.ReadFactor);
-  Assert.Equal(0.05m, CachingOf("gpt-6.1-terra", openai).ReadFactor);
-  Assert.Equal(0.05m, CachingOf("gpt-6.2-astra", openai).ReadFactor);
-  Assert.Equal(0.1m, CachingOf("gpt-6-astra", openai).ReadFactor);
-  Assert.Equal(1.25m, CachingOf("gpt-6-luna", openai).Lifetimes[0].WriteFactor);
-  var five = CachingOf("gpt-5-mini", openai);
-  Assert.Equal(1m, five.Lifetimes[0].WriteFactor);
-  Assert.Equal(0.1m, five.ReadFactor);
-  Assert.Equal(1m, CachingOf("gpt-5.5", openai).Lifetimes[0].WriteFactor);
-  Assert.Equal(0.25m, CachingOf("gpt-4.1-mini", openai).ReadFactor);
-  Assert.Equal(0.5m, CachingOf("gpt-4o-2024-08-06", openai).ReadFactor);
-  Assert.Equal(0.25m, CachingOf("o3", openai).ReadFactor);
-  foreach (var unnamed in ["o3-mini", "o1", "o1-mini", "o4-mini", "o3-pro", "gpt-5.5-pro", "gpt-6", "gpt-7-sol"]) {
-    Assert.Equal(LlmCacheKind.None, CachingOf(unnamed, openai).Kind);
-  }
-  Assert.Equal(LlmCacheKind.None, CachingOf("gpt-5.6-terra", "https://models.annex.example").Kind);
+[Test(Searching)]
+void the_orgs_domain_list_goes_out_as_allowed_domains_narrowed_never_widened() {
+  Answering(Said("Twenty minutes.", ""));
+  ProviderWebDomainsInForce.Stub(() => "recipes.example, kitchen.example");
+
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], []), "Searcher").Text());
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, ["shop.recipes.example"], []), "Searcher").Text());
+  Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], ["kitchen.example"]), "Searcher").Text());
+  Assert.Equal("PolicyRefused", RefusedAs(LookUp("How long do red lentils take?", 2, ["anywhere.example"], []), "Searcher"));
+
+  var bodies = InOrder().Select(s => s.Body).ToList();
+  Assert.Equal(3, bodies.Count);
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"allowed_domains\":[\"recipes.example\",\"kitchen.example\"]}}", bodies[0]);
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"allowed_domains\":[\"shop.recipes.example\"]}}", bodies[1]);
+  Assert.Contains("{\"type\":\"web_search\",\"filters\":{\"allowed_domains\":[\"recipes.example\"]}}", bodies[2]);
+  Assert.True(bodies.All(b => b.Contains("\"max_tool_calls\":2") && !b.Contains("blocked_domains") && !b.Contains("anywhere.example")));
 }
 ```
 
-From [`tests/caching.test.osy`](tests/caching.test.osy).
+From [`tests/websearch.test.osy`](tests/websearch.test.osy).
 
 ## Learn more
 

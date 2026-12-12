@@ -1,0 +1,257 @@
+namespace Osysharp.Models.OpenAi;
+
+using Osysharp.Http;
+using Osysharp.Llm;
+
+/// ⭐ OPENAI'S WEB SEARCH, ON THE RESPONSES API (`POST /v1/responses`). Chat Completions searches only with OpenAI's search
+/// models, which always search and take no list of domains; the Responses API's `web_search` tool takes one
+/// (`filters.allowed_domains` or `filters.blocked_domains`, up to 100 each) and a bound on its uses (`max_tool_calls`). So
+/// a request that offers web search, or goes on from an answer holding OpenAI's own blocks (its reasoning, a search it
+/// ran), goes there; every other request stays on Chat Completions, unchanged (`OnResponses`).
+///
+/// ⛔ NOTHING IS LEFT WITH OPENAI. Every request says `store: false` and sends the whole conversation, never a
+/// `previous_response_id`: what the model said and found goes back as the caller holds it, checked (`OpenAisOwn`).
+public partial class OpenAiClient {
+  /// The models whose page on OpenAI's site (developers.openai.com/api/docs/models/<model>) lists the web search tool,
+  /// as read on 12 Dec 2026. Left out: gpt-4.1-nano, o3-mini and o1, whose pages list no search;
+  /// and gpt-4o-mini and gpt-4.1-mini, which OpenAI's price list bills a fixed block of 8,000 input tokens per search
+  /// call that no usage field is said to report — a search there would be metered below its bill.
+  List<string> SearchingModels() {
+    return ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+            "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2", "gpt-5.1",
+            "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-4o", "o3", "o4-mini"];
+  }
+
+  /// A model's name as OpenAI's pages give it: trimmed, lower-cased, a dated snapshot's date taken off.
+  string PageName(string model) { return Regex.Replace(model.Trim().ToLower(), "-[0-9]{4}-[0-9]{2}-[0-9]{2}$", ""); }
+
+  /// ⭐ THE PROVIDER'S OWN TOOLS A MODEL RUNS (`ILlmClient.ServerToolsOf`): web search on the models whose page lists it
+  /// (`SearchingModels`), a dated snapshot as its model. Never web fetch: OpenAI has no tool that reads one page. Nothing
+  /// from a client pointed at another endpoint (`BaseUrl`): what it runs is not OpenAI's to say.
+  public List<LlmServerToolKind> ServerToolsOf(string model) {
+    if (!ServesOpenAisOwn()) { return []; }
+    return SearchingModels().Contains(PageName(model)) ? [LlmServerToolKind.WebSearch] : [];
+  }
+
+  /// ⭐ WHETHER OPENAI CAN SEND `model` THE SEARCH EXACTLY AS WRITTEN (`ILlmClient.SendsServerTools`), judged on the list
+  /// the organization's floor wrote. Not: a kind the model does not run; a list of more than 100 entries (OpenAI's limit);
+  /// an entry naming a path (OpenAI takes domains); a list of domains to keep to on any model but gpt-4o and gpt-4.1.
+  /// ⛔ WHY ONLY THOSE TWO: a reasoning model also opens pages and finds in them inside a search (`open_page`,
+  /// `find_in_page`), and no OpenAI page says `filters` binds those — so the list could be passed. FLIP CONDITION: an OpenAI
+  /// page, or a live probe, showing `open_page` stays inside `allowed_domains`.
+  public bool SendsServerTools(string model, LlmRequest request) {
+    var runs = ServerToolsOf(model);
+    var name = PageName(model);
+    foreach (var tool in request.ServerTools) {
+      if (!runs.Contains(tool.Kind)) { return false; }
+      if (tool.AllowedDomains.Count > 100 || tool.BlockedDomains.Count > 100) { return false; }
+      if (tool.AllowedDomains.Any(d => d.Contains("/")) || tool.BlockedDomains.Any(d => d.Contains("/"))) { return false; }
+      if (tool.AllowedDomains.Count > 0 && name != "gpt-4o" && name != "gpt-4.1") { return false; }
+    }
+    return true;
+  }
+
+  /// Whether `request` goes to the Responses API: on OpenAI's own endpoint, when it offers the provider's tools or holds
+  /// OpenAI's own blocks (a search it ran, its reasoning), which Chat Completions cannot carry.
+  bool OnResponses(LlmRequest request) {
+    if (!ServesOpenAisOwn()) { return false; }
+    if (request.ServerTools.Count > 0) { return true; }
+    foreach (var m in request.Messages) {
+      foreach (var b in m.Content) {
+        if (b.Kind == LlmBlockKind.ServerToolUse || b.Kind == LlmBlockKind.ServerToolResult || b.Kind == LlmBlockKind.Thinking) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Whether `model` reasons, so its reasoning must come back sealed (`reasoning.encrypted_content`) to go back on a
+  /// request that is not stored: the o-series, gpt-5 and later.
+  bool Reasons(string model) {
+    var name = PageName(model);
+    return name == "o1" || name.StartsWith("o3") || name.StartsWith("o4") || name.StartsWith("gpt-5") || name.StartsWith("gpt-6");
+  }
+
+  /// The whole answer, from the Responses API.
+  LlmResponse CompleteOnResponses(LlmRequest request) {
+    var r = Http.Post(BaseUrl + "/v1/responses", ResponsesBody(request, false), "application/json", Headers(false));
+    if (!r.IsSuccess) { throw new ExternalServiceException(Failure(r.StatusCode, r.Body)); }
+    var answer = JsonSerializer.Deserialize<ResponsesAnswer>(r.Body);
+    if (answer.Status == "failed") { throw new ExternalServiceException(Failure(r.StatusCode, r.Body)); }
+    var content = OutputBlocks(answer.Output);
+    var usage = answer.Usage;
+    return new LlmResponse {
+      Content = content,
+      StopReason = StoppedOn(answer, content),
+      InputTokens = FreshInput(usage),
+      OutputTokens = usage == null ? 0 : usage.OutputTokens,
+      CacheCreationTokens = WrittenIn(usage),
+      CacheReadTokens = CachedIn(usage),
+      WebSearches = Searches(content),
+    };
+  }
+
+  /// The answer as it is written, from the Responses API's events: the words (`response.output_text.delta`) and the
+  /// sources they cite as they come; each of OpenAI's own items whole once it is done (`response.output_item.done`) — the
+  /// reasoning, the search and what it found; the app's own tool calls as their three events. It closes with the whole
+  /// answer and its counts, read from `response.completed` (or `response.incomplete`); a stream cut short closes with what
+  /// was done. A failure OpenAI reports in the stream fails the call.
+  stream<LlmStreamEvent> StreamOnResponses(LlmRequest request) {
+    var calls = new Dictionary<string, string>();
+    List<LlmContentBlock> done = [];
+    ResponsesAnswer? closing = null;
+    foreach (var frame in Http.StreamEvents(BaseUrl + "/v1/responses", ResponsesBody(request, true), "application/json",
+                                            Headers(true))) {
+      if (!frame.StartsWith("{")) { continue; }
+      var e = JsonSerializer.Deserialize<ResponsesEvent>(frame);
+      if (e.Type == "response.output_text.delta" && (e.Delta ?? "") != "") {
+        yield return new LlmStreamEvent { Kind = LlmStreamEventKind.TextDelta, Delta = e.Delta };
+      } else if (e.Type == "response.output_text.annotation.added" && e.Annotation != null) {
+        string cited = e.Annotation!;
+        yield return new LlmStreamEvent { Kind = LlmStreamEventKind.Citation, CitationJson = cited };
+      } else if (e.Type == "response.output_item.added" && e.Item != null) {
+        string raw = e.Item!;
+        var item = JsonSerializer.Deserialize<OutputItem>(raw);
+        if (item.Type == "function_call") {
+          calls[item.Id ?? ""] = item.CallId ?? "";
+          yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ToolUseStart, ToolUseId = item.CallId ?? "", ToolName = item.Name ?? "" };
+        }
+      } else if (e.Type == "response.function_call_arguments.delta" && (e.Delta ?? "") != "") {
+        yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ToolInputDelta, ToolUseId = calls.GetValueOrDefault(e.ItemId ?? "", ""),
+                                          InputDelta = e.Delta };
+      } else if (e.Type == "response.output_item.done" && e.Item != null) {
+        string raw = e.Item!;
+        foreach (var b in BlocksOf(raw)) {
+          done.Add(b);
+          if (b.Kind == LlmBlockKind.ToolUse) {
+            yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ToolUseEnd, ToolUseId = b.ToolUseId };
+          } else if (b.Kind != LlmBlockKind.Text) {
+            yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ProviderBlock, Block = b };
+          }
+        }
+      } else if (e.Type == "response.completed" || e.Type == "response.incomplete") {
+        closing = e.Response;
+      } else if (e.Type == "response.failed" || e.Type == "error") {
+        throw new ExternalServiceException("OpenAI's stream failed: " + frame);
+      }
+    }
+
+    var content = closing != null && closing!.Output.Count > 0 ? OutputBlocks(closing!.Output) : done;
+    var usage = closing == null ? null : closing!.Usage;
+    var stop = closing == null ? (content.Any(b => b.Kind == LlmBlockKind.ToolUse) ? LlmStopReason.ToolUse : LlmStopReason.EndTurn)
+                               : StoppedOn(closing!, content);
+    yield return new LlmStreamEvent {
+      Kind = LlmStreamEventKind.MessageComplete,
+      StopReason = stop,
+      InputTokens = FreshInput(usage),
+      OutputTokens = usage == null ? 0 : usage.OutputTokens,
+      CacheCreationTokens = WrittenIn(usage),
+      CacheReadTokens = CachedIn(usage),
+      WebSearches = Searches(content),
+      Content = content,
+    };
+  }
+
+  // ── what goes up ──────────────────────────────────────────────────────────────────────────────────────────────
+
+  /// ⭐ THE RESPONSES API'S BODY: the instructions, the conversation (`ResponsesInput`), the app's tools flat beside the
+  /// search, the bound on the answer and on the search's uses, a schema as `text.format`, and `store: false` always.
+  Json ResponsesBody(LlmRequest request, bool streaming) {
+    // ⛔ A list the floor wrote and this client cannot send as written is never sent loosened: the Llm kit passed the model
+    // over already (`SendsServerTools`), and a request that reaches here anyway fails.
+    if (!SendsServerTools(request.Model, request)) {
+      throw new ArgumentException("OpenAI cannot send " + request.Model + " the web tools this request offers as they are written. "
+        + "Nothing was sent.");
+    }
+    var body = new ResponsesRequest {
+      Model = request.Model,
+      Input = ResponsesInput(request),
+      MaxOutputTokens = request.MaxTokens ?? MaxTokens,
+      Temperature = request.Temperature,
+      TopP = request.TopP,
+    };
+    var system = SystemText(request);
+    if (system != "") { body.Instructions = system; }
+
+    List<Json> tools = [];
+    foreach (var t in request.Tools) {
+      Json schema = t.InputSchemaJson;
+      tools.Add(Document(new { type = "function", name = t.Name, description = t.Description, parameters = schema }));
+    }
+    if (request.Tools.Count > 0) {
+      if (request.ToolChoice == LlmToolChoice.Any) { Json any = "\"required\""; body.ToolChoice = any; }
+      else if (request.ToolChoice == LlmToolChoice.None) { Json none = "\"none\""; body.ToolChoice = none; }
+      else if (request.ToolChoice == LlmToolChoice.Named) {
+        body.ToolChoice = new { type = "function", name = request.ToolChoiceName ?? "" };
+      }
+    }
+    var uses = 0;
+    foreach (var tool in request.ServerTools) {
+      tools.Add(WebSearchTool(tool));
+      uses = uses + tool.MaxUses;
+    }
+    if (tools.Count > 0) { body.Tools = tools; }
+    // Every use is held before the call, so the search is bounded to what was held: `max_tool_calls` bounds every built-in
+    // tool's calls in the response.
+    if (uses > 0) { body.MaxToolCalls = uses; }
+
+    if (request.OutputSchemaJson != null) {
+      Json schema = request.OutputSchemaJson!;
+      body.Text = new { format = new { type = "json_schema", name = request.OutputName, schema = schema, strict = false } };
+    }
+    if (Reasons(request.Model)) { body.Include = ["reasoning.encrypted_content"]; }
+    if (streaming) { body.Stream = true; }
+    body.PromptCacheKey = PromptCacheKey(request);
+
+    return JsonSerializer.Serialize(body,
+      new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });
+  }
+
+  /// The web search tool as OpenAI takes it: held to `allowed_domains`, or kept off `blocked_domains`, or bare — never both
+  /// lists, and never an empty `filters`.
+  Json WebSearchTool(LlmServerTool tool) {
+    if (tool.Kind != LlmServerToolKind.WebSearch) {
+      throw new ArgumentException("OpenAI has no web fetch: offer it web search alone. Nothing was sent.");
+    }
+    if (tool.AllowedDomains.Count > 0) {
+      return Document(new { type = "web_search", filters = new { allowed_domains = tool.AllowedDomains } });
+    }
+    if (tool.BlockedDomains.Count > 0) {
+      return Document(new { type = "web_search", filters = new { blocked_domains = tool.BlockedDomains } });
+    }
+    return Document(new { type = "web_search" });
+  }
+
+  /// ⭐ THE CONVERSATION AS THE RESPONSES API TAKES IT, in order: a person's turn as `input_text`, `input_image` and
+  /// `input_file` parts, after the results of the app's tools it carries (`function_call_output`); the model's turn as its
+  /// items one by one — its reasoning and its searches as OpenAI made them (`OpenAisOwn`), its words, its tool calls
+  /// (`function_call`).
+  List<Json> ResponsesInput(LlmRequest request) {
+    List<Json> all = [];
+    foreach (var m in request.Messages) {
+      if (m.Role == "assistant") { ModelItems(m, all); } else { PersonItems(m, all); }
+    }
+    return all;
+  }
+
+  /// A person's turn: the results it carries first, each straight after the call it answers, then its own words and files.
+  void PersonItems(LlmMessage m, List<Json> all) {
+    List<Json> parts = [];
+    foreach (var b in m.Content) {
+      if (b.Kind == LlmBlockKind.ToolResult) {
+        all.Add(Document(new { type = "function_call_output", call_id = b.ToolUseId ?? "", output = b.ResultJson ?? "" }));
+      } else if (b.Kind == LlmBlockKind.Text) {
+        parts.Add(Document(new { type = "input_text", text = b.Text ?? "" }));
+      } else if (b.Kind == LlmBlockKind.Image) {
+        parts.Add(Document(new { type = "input_image", image_url = "data:" + (b.MediaType ?? "") + ";base64," + (b.DataBase64 ?? "") }));
+      } else if (b.Kind == LlmBlockKind.Document) {
+        parts.Add(Document(new { type = "input_file", filename = "document.pdf",
+                                 file_data = "data:" + (b.MediaType ?? "") + ";base64," + (b.DataBase64 ?? "") }));
+      } else if (b.Kind != LlmBlockKind.ToolUse) {
+        throw NotOpenAis(b);
+      }
+    }
+    if (parts.Count > 0) { all.Add(Document(new { role = m.Role, content = parts })); }
+  }
+}

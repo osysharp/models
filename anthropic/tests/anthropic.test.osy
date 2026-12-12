@@ -2,6 +2,7 @@
 // for the API: it keeps each request it was sent, and answers as Anthropic does.
 using Osysharp.Llm;
 using Osysharp.Http;
+using Osysharp.Models.Anthropic;
 using FerryDesk;
 
 [TestFixture]
@@ -731,4 +732,67 @@ void earlier_searches_go_back_unchanged_without_their_tool_and_a_waiting_one_kee
   Assert.Contains("{\"type\":\"web_search_20260209\",\"name\":\"web_search\",\"max_uses\":1}", goesOn);
   Assert.Contains("\"tool_choice\":{\"type\":\"none\"}", goesOn);
   Assert.DoesNotContain("Answer now", goesOn);
+}
+
+// ── the fields Anthropic added to usage and to a stream's deltas (PLATFORM-1275) ─────────────────────────────────────
+
+/// The usage `message_start` carries today: the cache counts, and the tier, place and speed the answer was served at.
+string UsageAsSentToday() {
+  return "{\"input_tokens\":3000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,"
+    + "\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":1,"
+    + "\"service_tier\":\"standard\",\"inference_geo\":\"us\",\"speed\":\"standard\"}";
+}
+
+/// The usage `message_delta` carries today: the output count, and what it was made of.
+string ClosingUsageAsSentToday() {
+  return "{\"output_tokens\":20,\"output_tokens_details\":{\"thinking_tokens\":0}}";
+}
+
+/// The delta `message_delta` carries today: the stop reason, the stop sequence that ended it, why it stopped, and the
+/// container the answer ran in.
+string ClosingDeltaAsSentToday() {
+  return "{\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"###\",\"stop_details\":{\"type\":\"stop_sequence\"},"
+    + "\"container\":{\"id\":\"container_01\",\"expires_at\":\"2026-12-12T15:00:00Z\"}}";
+}
+
+/// A plain streamed answer, its usage and closing delta as Anthropic sends them today.
+List<string> StreamsAsSentToday(string text) {
+  return [
+    "{\"type\":\"message_start\",\"message\":{\"usage\":" + UsageAsSentToday() + "}}",
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":" + JsonSerializer.Serialize(text) + "}}",
+    "{\"type\":\"content_block_stop\",\"index\":0}",
+    "{\"type\":\"message_delta\",\"delta\":" + ClosingDeltaAsSentToday() + ",\"usage\":" + ClosingUsageAsSentToday() + "}",
+    "{\"type\":\"message_stop\"}",
+  ];
+}
+
+/// ⭐ PLATFORM-1275. A streamed answer whose usage and closing delta carry the fields Anthropic sends today is read whole:
+/// each new field binds to a member of its own, so nothing in the body is left that no member declares, and the reader
+/// writes no "matched nothing" warning to the log. The meter prices from the token counts alone, as before.
+[Test(Desk)]
+void the_newer_usage_and_delta_fields_are_read_without_warning() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return StreamsAsSentToday("The 14:10.");
+  });
+  Assert.Equal("The 14:10.", StreamedTurn(RequestOf("When is the next ferry from Visby?")).Content[0].Text);
+
+  // Priced from the counts, never from the tier, place or speed: 3000 at $0.10 a million and 20 at $0.50.
+  var row = ModelCall.Single();
+  Assert.Equal(3000, row.InputTokens);
+  Assert.Equal(20, row.OutputTokens);
+  Assert.Equal(310, row.CostMicros);
+
+  // Each new field is a member of its own, so the body has nothing left over to warn about.
+  var usage = JsonSerializer.Deserialize<AnthropicClient.Usage>(UsageAsSentToday());
+  Assert.Equal("standard", usage.ServiceTier);
+  Assert.Equal("us", usage.InferenceGeo);
+  Assert.Equal("standard", usage.Speed);
+  var closing = JsonSerializer.Deserialize<AnthropicClient.Usage>(ClosingUsageAsSentToday());
+  Assert.Contains("\"thinking_tokens\":0", JsonSerializer.Serialize(closing.OutputTokensDetails!));
+  var delta = JsonSerializer.Deserialize<AnthropicClient.StreamDelta>(ClosingDeltaAsSentToday());
+  Assert.Equal("###", delta.StopSequence);
+  Assert.Contains("\"type\":\"stop_sequence\"", JsonSerializer.Serialize(delta.StopDetails!));
+  Assert.Contains("\"id\":\"container_01\"", JsonSerializer.Serialize(delta.Container!));
 }

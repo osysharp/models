@@ -1172,6 +1172,14 @@ public class AnthropicClient : ILlmClient {
     [ExternalName("cache_creation")] public AnthropicClient.CacheCreation? CacheCreation;
     /// How many times its own tools ran.
     [ExternalName("server_tool_use")] public ServerToolUsage? ServerToolUse;
+    /// Where and how the answer was served: its tier (`standard`, `priority`, `batch`), the region it was made in, and
+    /// its speed. Read so nothing in the usage goes unread; the meter does not price from them.
+    [ExternalName("service_tier")] public string? ServiceTier;
+    [ExternalName("inference_geo")] public string? InferenceGeo;
+    [ExternalName("speed")] public string? Speed;
+    /// What the output tokens were made of, as Anthropic breaks them down. Kept as it came; the meter prices
+    /// `output_tokens` alone.
+    [ExternalName("output_tokens_details")] public Json? OutputTokensDetails;
   }
 
   /// The tokens written to the cache, by how long they last. The meter prices an hour's at its own price.
@@ -1218,6 +1226,11 @@ public class AnthropicClient : ILlmClient {
     [ExternalName("signature")] public string? Signature;
     /// A source the text cites (`citations_delta`).
     [ExternalName("citation")] public Json? Citation;
+    /// Beside the stop reason in `message_delta`: the stop sequence that ended the answer, what Anthropic says about why
+    /// it stopped, and the container the answer's tools ran in. Kept as they came.
+    [ExternalName("stop_sequence")] public string? StopSequence;
+    [ExternalName("stop_details")] public Json? StopDetails;
+    [ExternalName("container")] public Json? Container;
   }
 }
 

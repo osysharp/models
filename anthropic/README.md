@@ -135,6 +135,7 @@ Taken from this package's own tests, which compile and run on every release.
 ```osy
 using Osysharp.Llm;
 using Osysharp.Http;
+using Osysharp.Models.Anthropic;
 using FerryDesk;
 
 [Test(Desk)]

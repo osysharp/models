@@ -1,5 +1,11 @@
 # Osysharp.Models.Anthropic — changes
 
+## 2.2.0
+- An answer's usage and a stream's closing delta are read whole, with the fields Anthropic sends today:
+  `AnthropicClient.Usage` gains `ServiceTier`, `InferenceGeo`, `Speed` and `OutputTokensDetails`, and
+  `AnthropicClient.StreamDelta` gains `StopSequence`, `StopDetails` and `Container`. Every call no longer writes a
+  warning that the body carries fields nothing declares. The meter still prices from the token counts alone.
+
 ## 2.1.1
 - An answer that used web search or web fetch goes back in the next round as it came: a fetched page whose text holds
   brackets or braces is no longer refused. A provider block the app wrote that points Anthropic at a URL or a file is

@@ -210,9 +210,9 @@ using Osysharp.Models.Gemini;
 void under_a_domain_list_a_gemini_web_search_is_refused_before_anything_is_sent() {
   AnsweringGrounded();
 
-  ProviderWebDomainsInForce.Stub(() => "gardens.example");
+  LlmServerTool.WebDomainsInForce.Stub(() => "gardens.example");
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], []), "Searcher"));
-  ProviderWebDomainsInForce.Stub(() => "");
+  LlmServerTool.WebDomainsInForce.Stub(() => "");
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", ["gardens.example"], []), "Searcher"));
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], ["spam.example"]), "Searcher"));
   Assert.Equal(0, Sent.Count());

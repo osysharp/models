@@ -41,7 +41,7 @@ void a_gemini_model_reads_pictures_and_pdfs_and_any_other_model_none() {
   Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-embedding-001" }.Files());
 }
 
-/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `InputWindowOf` falls back to): Google's
+/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `ModelPrice.InputWindowOf` falls back to): Google's
 /// own figure for each model its pages list — 1,048,576 tokens, on 2.5, 3.x and 4 — and none for a model they do not.
 [Test]
 void a_gemini_model_says_the_window_googles_page_gives_it_and_any_other_model_none() {

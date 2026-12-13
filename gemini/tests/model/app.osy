@@ -25,7 +25,7 @@ entity Sent {
   security { allow read, create when IsAuthenticated || IsAnonymous; }
 }
 
-string Answer(string question) { return (await Llm.Complete(RequestOf(question, "You advise growers."), new LlmCall())).Text(); }
+string Answer(string question) { return (await Llm.Complete(LlmRequest.FromPrompt(question, "You advise growers."), new LlmCall())).Text(); }
 
 Care ReadLabel(string label) { return await Llm.Extract<Care>(label); }
 /// A care label read off a photo or a PDF.
@@ -33,7 +33,7 @@ Care ReadLabelFile(string mediaType, byte[] bytes) { return await Llm.Extract<Ca
 
 /// One turn with a tool the model may — or must — call.
 LlmResult AskWithStock(string question, LlmToolChoice choice) {
-  var request = RequestOf(question, "You advise growers.");
+  var request = LlmRequest.FromPrompt(question, "You advise growers.");
   request.Tools.Add(new LlmToolDefinition {
     Name = "in_stock", Description = "How many of a plant the nursery has.",
     InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"plant\":{\"type\":\"string\"}},\"required\":[\"plant\"]}",

@@ -59,7 +59,7 @@ void AnsweringGrounded() {
 
 /// A question looked up through Google Search: at most `uses` searches, held to `domains`, never reaching `blocked`.
 LlmRequest LookUp(string question, List<string> domains, List<string> blocked) {
-  var request = RequestOf(question, "You advise growers.");
+  var request = LlmRequest.FromPrompt(question, "You advise growers.");
   request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebSearch, MaxUses = 1,
                                               AllowedDomains = domains, BlockedDomains = blocked });
   return request;
@@ -132,9 +132,9 @@ void a_web_search_goes_out_as_google_search_on_flash_lite_and_comes_back_cited_a
 void under_a_domain_list_a_gemini_web_search_is_refused_before_anything_is_sent() {
   AnsweringGrounded();
 
-  ProviderWebDomainsInForce.Stub(() => "gardens.example");
+  LlmServerTool.WebDomainsInForce.Stub(() => "gardens.example");
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], []), "Searcher"));
-  ProviderWebDomainsInForce.Stub(() => "");
+  LlmServerTool.WebDomainsInForce.Stub(() => "");
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", ["gardens.example"], []), "Searcher"));
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], ["spam.example"]), "Searcher"));
   Assert.Equal(0, Sent.Count());

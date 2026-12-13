@@ -126,15 +126,50 @@ string AskedWith(LlmEffort? effort, List<LlmServerToolKind> tools) {
   catch (Exception e) { return e.Type; }
 }
 
-/// ⭐ PLATFORM-903. Gemini's kit runs none of the provider's own web tools, and says so: a model of it lists none, and a
-/// request that offers web search is refused before anything is held, sent or metered — never sent with the tool dropped.
+/// The web tools `model` lists, joined.
+string ToolsOf(string model) {
+  return string.Join(",", new LlmModel { Client = new GeminiClient(), Model = model }.ServerTools().Select(t => t.ToString()));
+}
+
+/// A question offering `tools` on the nursery's model `model`: "served", or the type of what refused it.
+[SuppressWarning("observability-catch-without-log")]
+string OfferedOn(string model, List<LlmServerToolKind> tools) {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return Says("Once a week.", 100, 0, 10);
+  });
+  var request = RequestOf("How often do I water a fig?", "You advise growers.");
+  foreach (var kind in tools) { request.ServerTools.Add(new LlmServerTool { Kind = kind, MaxUses = 1 }); }
+  try { await Llm.Complete(request, new LlmCall { Model = model }); return "served"; }
+  catch (Exception e) { return e.Type; }
+}
+
+/// ⭐ PLATFORM-1294 (A6), widened from PLATFORM-903. Gemini 2.5 Flash-Lite alone lists web search, with or without the
+/// `models/` prefix. Google bills it once per prompt, while Gemini 3 and later bill each search the model chooses, with no
+/// bound. No Gemini model lists web fetch: `urlContext` takes no list of domains. A request offering a tool its model does
+/// not list is refused before anything is held, sent or metered, and never sent with the tool dropped. Nothing ever goes
+/// out as `urlContext`.
 [Test(Keys)]
-void a_gemini_model_offered_web_search_is_refused_and_nothing_is_sent() {
-  Assert.Equal(0, new LlmModel { Client = new GeminiClient(), Model = "gemini-2.5-flash" }.ServerTools().Count);
-  Assert.Equal("Osysharp.Llm.LlmRouteDenied", AskedWith(null, [LlmServerToolKind.WebSearch]));
-  Assert.Equal("Osysharp.Llm.LlmRouteDenied", AskedWith(null, [LlmServerToolKind.WebFetch]));
+void a_gemini_model_offered_a_web_tool_it_does_not_run_is_refused_and_nothing_is_sent() {
+  Assert.Equal("WebSearch", ToolsOf("gemini-2.5-flash-lite"));
+  Assert.Equal("WebSearch", ToolsOf("models/gemini-2.5-flash-lite"));
+  Assert.Equal("WebSearch", ToolsOf("Gemini-2.5-Flash-Lite"));
+  List<string> silent = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-3-flash-preview",
+    "gemini-3-pro-preview", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-carbon", "gemini-2.5-flash-lite-preview-06-17"];
+  Assert.Equal("", string.Join("", silent.Select(m => ToolsOf(m) == "" ? "" : m + " ").ToList()));
+
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Searcher", [LlmServerToolKind.WebFetch]));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Searcher", [LlmServerToolKind.WebSearch, LlmServerToolKind.WebFetch]));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Thinker", [LlmServerToolKind.WebSearch]));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Thinker", [LlmServerToolKind.WebFetch]));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", OfferedOn("Gardener", [LlmServerToolKind.WebSearch]));
   Assert.Equal(0, Sent.Count());
   Assert.Equal(0, ModelCall.Count());
+
+  Assert.Equal("served", OfferedOn("Searcher", [LlmServerToolKind.WebSearch]));
+  var body = Sent.Single().Body;
+  Assert.DoesNotContain("urlContext", body);
+  Assert.DoesNotContain("url_context", body);
 }
 
 /// ⭐ PLATFORM-903. Gemini's kit takes no effort: a model of it lists none, a request asking one goes out without it, and

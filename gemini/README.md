@@ -70,10 +70,24 @@ separate decision — see [`Osysharp.LlmRouter`](../llm-router) and [`Osysharp.L
 
 ## What it does, and what it deliberately does not
 
-- **No effort, no web tools.** A model of this kit takes no effort (`LlmModel.Efforts()` is empty) and runs none of
-  Gemini's own web tools (`LlmModel.ServerTools()` is empty). A request's `Effort` is not sent, and the meter row keeps
-  what the call asked (`ModelCall.Effort`); a request offering web search or web fetch is refused before anything is
-  held, sent or metered.
+- **No effort.** A model of this kit takes no effort (`LlmModel.Efforts()` is empty). A request's `Effort` is not sent,
+  and the meter row keeps what the call asked (`ModelCall.Effort`).
+- **Google Search on Gemini 2.5 Flash-Lite, and only where no list of domains is in force.** `LlmModel.ServerTools()`
+  lists web search for `gemini-2.5-flash-lite` and nothing for any other model; no model lists web fetch. A request
+  offering web search goes out with Gemini's `googleSearch` tool alone. Gemini's tool takes no list of domains, so the
+  model is passed over before anything is held or sent when the organization keeps a list, when the app names domains to
+  keep to or to block, when the request also offers the app's own tools, or when it asks for a typed value. Gemini 3
+  and later are left out because Google bills each search the model chooses, with no bound a request can set.
+  - The answer comes back as the search (`ServerToolUse`, its queries as `InputJson`), what it found
+    (`ServerToolResult`), and the words, with the pages they cite as `CitationsJson`. A streamed answer sends the search
+    and the citations once its words are written, and the whole answer in `MessageComplete.Content`.
+  - Each request sent with the search is metered as one search at the price book's `WebSearch`, since Google bills a
+    grounded prompt once. What the search brought into the prompt (`toolUsePromptTokenCount`) is metered as input.
+  - On a following turn the earlier answer goes back as its words alone: Gemini has no place for the search. A search
+    block Gemini did not make is refused before anything is sent.
+  - **Show the search suggestions.** Google's terms for grounding require an app to show the search suggestions beside a
+    grounded answer. `GeminiClient.SearchSuggestions(response.Content)` returns them as the HTML and CSS Google rendered,
+    or "" when the answer was not grounded.
 - **Structured output.** When the request carries a schema (`LlmRequest.OutputSchemaJson`, which `Llm.Extract<T>` and
   `Llm.Decide<T>` set), it goes out as `generationConfig.responseMimeType` (`application/json`) with
   `generationConfig.responseJsonSchema`. The answer comes back as the candidate's text, which is the JSON.
@@ -111,7 +125,9 @@ it, so each test reads the exact request that would have gone out and decides wh
 address (model in the path, key in a header), system instruction and body of a plain question, with the answer read
 back and the meter pricing the cached prefix apart from the fresh prompt; a typed value asked for through
 `responseMimeType` and `responseJsonSchema`; a tool call read back as one, with `toolConfig` as sent for each choice;
-and a 503 answer surfacing as the provider's failure and landing on the meter as a failed call.
+and a 503 answer surfacing as the provider's failure and landing on the meter as a failed call. `search.test.osy` covers
+Google Search grounding: the search sent and its answer read back cited and metered, whole and streamed; the model passed
+over under a list of domains, beside the app's tools or with a schema; and what goes back on a following turn.
 
 ```
 osy test kits/gemini/tests
@@ -186,21 +202,28 @@ From [`tests/gemini.test.osy`](tests/gemini.test.osy).
 
 ```osy
 using Osysharp.Llm;
-using Osysharp.Models.Gemini;
+using Osysharp.Http;
 using PlantNursery;
+using Osysharp.Models.Gemini;
 
-[Test]
-void a_gemini_model_reads_pictures_and_pdfs_and_any_other_model_none() {
-  List<LlmBlockKind> both = [LlmBlockKind.Image, LlmBlockKind.Document];
-  Assert.Equal(both, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-2.5-flash" }.Files());
-  Assert.Equal(both, new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "models/gemini-1.5-pro" }.Files());
-  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-pro" }.Files());
-  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemma-3-27b-it" }.Files());
-  Assert.Empty(new LlmModel { Name = "Any", Client = new GeminiClient(), Model = "gemini-embedding-001" }.Files());
+[Test(Searching)]
+void under_a_domain_list_a_gemini_web_search_is_refused_before_anything_is_sent() {
+  AnsweringGrounded();
+
+  ProviderWebDomainsInForce.Stub(() => "gardens.example");
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], []), "Searcher"));
+  ProviderWebDomainsInForce.Stub(() => "");
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", ["gardens.example"], []), "Searcher"));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], ["spam.example"]), "Searcher"));
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(0, ModelCall.Count());
+
+  Assert.Equal("served", RefusedOn(LookUp("How often do I water a fig?", [], []), "Searcher"));
+  Assert.Equal(1, Sent.Count());
 }
 ```
 
-From [`tests/caching.test.osy`](tests/caching.test.osy).
+From [`tests/search.test.osy`](tests/search.test.osy).
 
 ## Learn more
 

@@ -9,5 +9,11 @@ app.Llm = new LlmSetup {
   Models = [
     new LlmModel { Name = "Gardener", Client = new GeminiClient { ApiKey = Secret.Gemini }, Model = "gemini-2.5-flash",
                    Price = new LlmPrice { Input = 0.3m, Output = 2.5m, CacheRead = 0.03m } },
+    // Gemini 2.5 Flash-Lite, which searches Google at $35 a thousand grounded prompts.
+    new LlmModel { Name = "Searcher", Client = new GeminiClient { ApiKey = Secret.Gemini }, Model = "gemini-2.5-flash-lite",
+                   Price = new LlmPrice { Input = 0.1m, Output = 0.4m, CacheRead = 0.01m, WebSearch = 35m } },
+    // A Gemini 3 model, whose search is billed per query the model chooses.
+    new LlmModel { Name = "Thinker", Client = new GeminiClient { ApiKey = Secret.Gemini }, Model = "gemini-3-flash-preview",
+                   Price = new LlmPrice { Input = 0.5m, Output = 3m, CacheRead = 0.05m } },
   ],
 };

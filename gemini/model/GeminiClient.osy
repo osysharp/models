@@ -20,6 +20,10 @@ using Osysharp.Llm;
 ///
 /// ⛔ NOR DOES IT POLICE SPEND. The kill switch, the budget reservation, the metering row and the cost rollup all
 /// happen above the seam, from the token counts reported here — so report what Gemini reported, never an estimate.
+///
+/// ⚠ ONE FILE, NOT `<Type>.<Concern>.osy` PARTS: on osy 0.29.2 a `partial` GeminiClient — any part split off — is unknown
+/// to every app that imports `Osysharp.Models.Gemini`, so the class stays whole until the compiler keeps it. Its sections: the calls, the request and
+/// the conversation; Google Search grounding; Gemini's JSON as classes.
 public class GeminiClient : ILlmClient {
   /// A `new { … }` handed on as the `Json` document it is. osy 0.17.13 and 0.17.14 put a bare anonymous object into a
   /// `List<Json>` as the object rather than its document, and the body nesting the list then failed to send; passing it
@@ -63,6 +67,11 @@ public class GeminiClient : ILlmClient {
         index = index + 1;
       }
     }
+    // What Google Search found, when the model searched: the search's blocks first, then the words citing their pages.
+    if (candidate != null && candidate.GroundingMetadata != null) {
+      string grounding = candidate.GroundingMetadata!;
+      content = WithGrounding(grounding, content);
+    }
 
     var usage = answer.UsageMetadata;
     var cached = Cached(usage);
@@ -74,6 +83,7 @@ public class GeminiClient : ILlmClient {
       // Gemini charges no cache WRITE on an implicit cache: only reading the cached prefix is priced.
       CacheCreationTokens = 0,
       CacheReadTokens = cached,
+      WebSearches = SearchesSent(request),
     };
   }
 
@@ -85,6 +95,10 @@ public class GeminiClient : ILlmClient {
     var stopReason = LlmStopReason.EndTurn;
     var wantsTools = false;
     var index = 0;
+    // What a grounded answer puts in `MessageComplete`: its words and calls as they came, and the last grounding sent.
+    var words = "";
+    List<LlmContentBlock> calls = [];
+    string? grounding = null;
 
     foreach (var frame in Http.StreamEvents(Endpoint(request.Model, "streamGenerateContent") + "?alt=sse",
                                            Body(request), "application/json", Headers(true))) {
@@ -93,13 +107,18 @@ public class GeminiClient : ILlmClient {
 
         if (chunk.UsageMetadata != null) {
           cached = Cached(chunk.UsageMetadata);
-          inputTokens = chunk.UsageMetadata.PromptTokenCount - cached;
+          inputTokens = Prompt(chunk.UsageMetadata) - cached;
           outputTokens = chunk.UsageMetadata.CandidatesTokenCount;
         }
 
         var candidate = chunk.Candidates == null ? null : chunk.Candidates.FirstOrDefault();
+        if (candidate != null && candidate.GroundingMetadata != null) {
+          string found = candidate.GroundingMetadata!;
+          grounding = found;
+        }
         foreach (var part in Parts(candidate)) {
           if (part.Text != null && part.Text != "") {
+            words = words + part.Text;
             yield return new LlmStreamEvent { Kind = LlmStreamEventKind.TextDelta, Delta = part.Text };
           } else if (part.FunctionCall != null) {
             wantsTools = true;
@@ -107,6 +126,8 @@ public class GeminiClient : ILlmClient {
             // around it. A consumer written against the seam cannot tell the difference, which is the point.
             var id = "gemini-tool-" + Convert.ToString(index);
             index = index + 1;
+            calls.Add(new LlmContentBlock { Kind = LlmBlockKind.ToolUse, ToolUseId = id, ToolName = part.FunctionCall.Name ?? "",
+                                            InputJson = part.FunctionCall.Args ?? "{}" });
             yield return new LlmStreamEvent {
               Kind = LlmStreamEventKind.ToolUseStart, ToolUseId = id, ToolName = part.FunctionCall.Name ?? "",
             };
@@ -123,6 +144,25 @@ public class GeminiClient : ILlmClient {
       }
     }
 
+    // A grounded answer's search, what it found and the pages its words cite, from the last chunk that said them: Gemini
+    // sends them once the words are written. The whole answer then closes the stream, as a provider making blocks of its
+    // own puts it.
+    List<LlmContentBlock> content = [];
+    if (grounding != null) {
+      List<LlmContentBlock> made = [];
+      if (words != "") { made.Add(new LlmContentBlock { Kind = LlmBlockKind.Text, Text = words }); }
+      foreach (var call in calls) { made.Add(call); }
+      content = WithGrounding(grounding!, made);
+      foreach (var b in content) {
+        if (b.Kind == LlmBlockKind.ServerToolUse || b.Kind == LlmBlockKind.ServerToolResult) {
+          yield return new LlmStreamEvent { Kind = LlmStreamEventKind.ProviderBlock, Block = b };
+        }
+      }
+      foreach (var cite in CitationsOf(JsonSerializer.Deserialize<Grounding>(grounding!))) {
+        yield return new LlmStreamEvent { Kind = LlmStreamEventKind.Citation, CitationJson = cite };
+      }
+    }
+
     // ⛔ THE LAST EVENT OF EVERY STREAM, whatever the stream did — it is what the call is priced from.
     yield return new LlmStreamEvent {
       Kind = LlmStreamEventKind.MessageComplete,
@@ -131,6 +171,8 @@ public class GeminiClient : ILlmClient {
       OutputTokens = outputTokens,
       CacheCreationTokens = 0,
       CacheReadTokens = cached,
+      WebSearches = SearchesSent(request),
+      Content = content,
     };
   }
 
@@ -176,6 +218,9 @@ public class GeminiClient : ILlmClient {
       body.SystemInstruction = new { parts = parts };
     }
 
+    // Google Search, alone: never beside the app's own functions or a list of domains (`SendsServerTools`).
+    if (request.ServerTools.Count > 0) { body.Tools = SearchTools(request); }
+
     if (request.Tools.Count > 0) {
       List<Json> declared = [];
       foreach (var t in request.Tools) {
@@ -215,6 +260,9 @@ public class GeminiClient : ILlmClient {
     var names = ToolNames(request);
     List<Json> all = [];
     foreach (var m in request.Messages) {
+      // An earlier search and what it found go back as nothing (Gemini has no slot for them), once checked as Gemini's
+      // own; the words citing them go back as plain text.
+      CheckGrounding(m);
       List<Json> parts = [];
       foreach (var b in m.Content) {
         if (b.Kind == LlmBlockKind.Text) {
@@ -278,7 +326,8 @@ public class GeminiClient : ILlmClient {
     return joined;
   }
 
-  int Prompt(Usage? usage) { return usage == null ? 0 : usage.PromptTokenCount; }
+  /// The prompt as billed: what was sent and what a search brought in (`toolUsePromptTokenCount`, counted apart).
+  int Prompt(Usage? usage) { return usage == null ? 0 : usage.PromptTokenCount + usage.ToolUsePromptTokenCount; }
 
   /// ⭐ THE FILES A MODEL READS (`ILlmClient.FilesOf`): a Gemini model from 1.5 on reads a picture and a PDF, sent inline
   /// (`inlineData`); Gemini 1.0 (`gemini-pro`, `gemini-1.0-…`) and any model that is not Gemini (Gemma, an embedding model)
@@ -364,6 +413,178 @@ public class GeminiClient : ILlmClient {
     return "Gemini answered " + Convert.ToString(status) + ": " + body;
   }
 
+  // ── Google Search grounding ───────────────────────────────────────────────────────────────────────────────────────
+  //
+  // ⭐ ON GEMINI 2.5 FLASH-LITE ALONE. Gemini's `googleSearch` tool takes no list of domains (only `timeRangeFilter` and
+  // `searchTypes`), so it goes out only where no list is in force: under the organization's list, or an app's own domains
+  // to keep to or to block, the model is passed over before anything is held or sent (`SendsServerTools`). Flash-Lite is
+  // the one model still served that Google bills once per grounded prompt; Gemini 3 and later bill each search the model
+  // chooses, with no bound a request can set and no count in the answer, so none of them lists search. `urlContext` takes
+  // no fields at all, so web fetch is listed on no model.
+  //
+  // What the search found comes back as the provider's own blocks — a `ServerToolUse` and its `ServerToolResult`, both
+  // holding `groundingMetadata` whole — then the words, citing their pages (`groundingSupports`). Gemini has no slot for
+  // them on a following turn, so they go back as nothing and the words as plain text, after a check that Gemini made them
+  // (`CheckGrounding`).
+  //
+  // SECURITY-INVARIANT(llm-provider-web-tools-are-held-to-the-orgs-policy): a Gemini web search is never sent under a list
+  // of domains, a function tool or a schema, and never on a model but gemini-2.5-flash-lite — guarded by
+  // tests/search.test.osy `under_a_domain_list_a_gemini_web_search_is_refused_before_anything_is_sent`,
+  // `a_gemini_web_search_beside_the_apps_tools_or_a_schema_is_passed_over` and tests/gemini.test.osy
+  // `a_gemini_model_offered_a_web_tool_it_does_not_run_is_refused_and_nothing_is_sent`.
+
+  /// ⭐ THE SEARCH SUGGESTIONS OF A GROUNDED ANSWER, which Google's terms require an app to show beside it: the HTML and CSS
+  /// Gemini rendered (`searchEntryPoint.renderedContent`), read off the answer's blocks (`response.Content`). "" when the
+  /// answer was not grounded.
+  public static string SearchSuggestions(List<LlmContentBlock> content) {
+    foreach (var b in content) {
+      if (b.Kind == LlmBlockKind.ServerToolResult && b.ToolUseId == "gemini-search-0" && b.ProviderJson != null
+          && b.ProviderJson!.Trim().StartsWith("{")) {
+        var grounding = JsonSerializer.Deserialize<Grounding>(b.ProviderJson!);
+        if (grounding.SearchEntryPoint != null) { return grounding.SearchEntryPoint!.RenderedContent ?? ""; }
+      }
+    }
+    return "";
+  }
+
+  /// The id every Gemini search block carries: an answer is grounded once, whatever it searched for.
+  string SearchId() { return "gemini-search-0"; }
+
+  /// A model's name as Google's pages give it: trimmed, lower-cased, without the `models/` prefix.
+  string PageName(string model) {
+    var name = model.Trim().ToLower();
+    return name.StartsWith("models/") ? name.Substring(7) : name;
+  }
+
+  /// ⭐ THE PROVIDER'S OWN TOOLS A MODEL RUNS (`ILlmClient.ServerToolsOf`): web search on gemini-2.5-flash-lite, with or
+  /// without the `models/` prefix, and nothing on any other model. Never web fetch.
+  public List<LlmServerToolKind> ServerToolsOf(string model) {
+    return PageName(model) == "gemini-2.5-flash-lite" ? [LlmServerToolKind.WebSearch] : [];
+  }
+
+  /// ⭐ WHETHER GEMINI CAN SEND `model` THE SEARCH EXACTLY AS WRITTEN (`ILlmClient.SendsServerTools`), judged on the copy
+  /// the organization's floor wrote. Not: a kind the model does not run; any list of domains, the organization's or the
+  /// app's, since `googleSearch` takes none; the app's own function tools beside it, which Gemini takes beside a
+  /// built-in tool only from Gemini 3; a schema for the answer, held back until a live call shows Flash-Lite grounds one.
+  public bool SendsServerTools(string model, LlmRequest request) {
+    if (request.ServerTools.Count == 0) { return true; }
+    if (request.Tools.Count > 0 || request.OutputSchemaJson != null) { return false; }
+    var runs = ServerToolsOf(model);
+    foreach (var tool in request.ServerTools) {
+      if (!runs.Contains(tool.Kind)) { return false; }
+      if (tool.AllowedDomains.Count > 0 || tool.BlockedDomains.Count > 0) { return false; }
+    }
+    return true;
+  }
+
+  /// The tools of a request offering search: Google Search alone, bare. ⛔ A request this client cannot send as written
+  /// never goes out loosened: the Llm kit passed the model over already (`SendsServerTools`), and one that reaches here
+  /// anyway fails.
+  List<Json> SearchTools(LlmRequest request) {
+    if (!SendsServerTools(request.Model, request)) {
+      throw new ArgumentException("Gemini cannot send " + request.Model + " the web tools this request offers as they are written. "
+        + "Nothing was sent.");
+    }
+    Json bare = "{}";
+    List<Json> tools = [];
+    tools.Add(Document(new { googleSearch = bare }));
+    return tools;
+  }
+
+  /// The searches a request is billed for: one for every prompt sent with Google Search, whether or not the model ran it.
+  int SearchesSent(LlmRequest request) {
+    return request.ServerTools.Any(t => t.Kind == LlmServerToolKind.WebSearch) ? 1 : 0;
+  }
+
+  // ── what comes back ───────────────────────────────────────────────────────────────────────────────────────────────
+
+  /// The answer's blocks with its grounding `raw` (`groundingMetadata`) in place: the search, what it found, the words as
+  /// one block citing their pages, then anything else the answer held, in order.
+  List<LlmContentBlock> WithGrounding(string raw, List<LlmContentBlock> made) {
+    var grounding = JsonSerializer.Deserialize<Grounding>(raw);
+    var queries = grounding.WebSearchQueries ?? [];
+    List<LlmContentBlock> content = [
+      new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse, ToolUseId = SearchId(), ToolName = "web_search",
+                            InputJson = JsonSerializer.Serialize(new { queries = queries }), ProviderJson = raw },
+      new LlmContentBlock { Kind = LlmBlockKind.ServerToolResult, ToolUseId = SearchId(), ToolName = "web_search_tool_result",
+                            ProviderJson = raw },
+    ];
+    var words = string.Join("", made.Where(b => b.Kind == LlmBlockKind.Text).Select(b => b.Text ?? "").ToList());
+    if (words != "") {
+      var text = new LlmContentBlock { Kind = LlmBlockKind.Text, Text = words };
+      var cites = CitationsOf(grounding);
+      if (cites.Count > 0) { text.CitationsJson = "[" + string.Join(",", cites) + "]"; }
+      content.Add(text);
+    }
+    foreach (var b in made) {
+      if (b.Kind != LlmBlockKind.Text) { content.Add(b); }
+    }
+    return content;
+  }
+
+  /// Each citation of the answer, as its JSON: the words a support covers and the pages it names, in place of their
+  /// numbers. A number that names no page is left out.
+  List<string> CitationsOf(Grounding grounding) {
+    List<string> cites = [];
+    if (grounding.GroundingSupports == null) { return cites; }
+    var pages = grounding.GroundingChunks ?? [];
+    foreach (var support in grounding.GroundingSupports!) {
+      var cite = new CitedSupport { Segment = support.Segment, ConfidenceScores = support.ConfidenceScores };
+      foreach (var at in support.GroundingChunkIndices ?? []) {
+        if (at >= 0 && at < pages.Count) { cite.GroundingChunks.Add(pages[at]); }
+      }
+      cites.Add(JsonSerializer.Serialize(cite,
+        new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull }));
+    }
+    return cites;
+  }
+
+  // ── what goes back ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /// ⛔ A SEARCH GOES BACK ONLY AS GEMINI MADE IT, though nothing of it is sent: in the model's own turn, a search named
+  /// `web_search` under Gemini's id holding its grounding, followed by its result. Anything else — another provider's
+  /// search, another tool, a result that answers no search, a search with no result — is refused (`ArgumentException`)
+  /// before anything is sent, never dropped as if it had not been there.
+  void CheckGrounding(LlmMessage m) {
+    List<string> searches = [];
+    foreach (var b in m.Content) {
+      if (b.Kind == LlmBlockKind.ServerToolUse) {
+        if (m.Role != "assistant" || (b.ToolName ?? "") != "web_search" || (b.ToolUseId ?? "") != SearchId()
+            || !IsGrounding(b.ProviderJson) || searches.Contains(SearchId())) { throw NotGeminis(b); }
+        searches.Add(SearchId());
+      } else if (b.Kind == LlmBlockKind.ServerToolResult) {
+        if (m.Role != "assistant" || (b.ToolName ?? "") != "web_search_tool_result" || !searches.Contains(b.ToolUseId ?? "")
+            || !IsGrounding(b.ProviderJson)) { throw NotGeminis(b); }
+        searches.Remove(b.ToolUseId ?? "");
+      }
+    }
+    if (searches.Count > 0) {
+      throw new ArgumentException("A web search goes back to Gemini with its result after it, as the answer handed it out, and "
+        + "this one has none: send back the blocks of the answer itself (`response.Content`). Nothing was sent.");
+    }
+  }
+
+  /// Whether `json` is grounding as Gemini writes it: an object holding only the keys of `groundingMetadata`.
+  bool IsGrounding(string? json) {
+    var raw = json == null ? "" : json!.Trim();
+    if (!raw.StartsWith("{")) { return false; }
+    List<string> known = ["webSearchQueries", "searchEntryPoint", "groundingChunks", "groundingSupports", "retrievalMetadata",
+                          "imageSearchQueries"];
+    var members = JsonSerializer.Deserialize<Dictionary<string, Json>>(raw);
+    if (members.Count == 0) { return false; }
+    foreach (var key in members.Keys) {
+      if (!known.Contains(key)) { return false; }
+    }
+    return true;
+  }
+
+  /// The refusal of a block that is not Gemini's own as it made it.
+  ArgumentException NotGeminis(LlmContentBlock b) {
+    return new ArgumentException($"A {b.Kind} block goes back to Gemini only as Gemini made it — a web search it ran followed by "
+      + "its result, in the model's own turn — and this one is not: send back the blocks of the answer itself "
+      + "(`response.Content`). Nothing was sent.");
+  }
+
   // The Google Gemini API on the wire. Its request names are snake_case and its response names are camelCase — Google's
   // own inconsistency, not a choice here — so each field says its own external name and the class names stay Osy#'s.
 
@@ -379,7 +600,7 @@ public class GeminiClient : ILlmClient {
     /// The system prompt, as its own object rather than a message. Absent when the app declared none.
     [ExternalName("system_instruction")] public Json? SystemInstruction;
     [ExternalName("contents")] public List<Json> Contents = [];
-    /// Absent when the app declared no tools — and ONE object holding every declaration when it did.
+    /// Absent when the app declared no tools. ONE object holding every declaration when it did, or Google Search alone.
     [ExternalName("tools")] public List<Json>? Tools;
     [ExternalName("generationConfig")] public GeminiClient.GenerationConfig? GenerationConfig;
     /// Absent when the model decides for itself, which is Gemini's default.
@@ -406,6 +627,9 @@ public class GeminiClient : ILlmClient {
   public class Candidate {
     [ExternalName("content")] public GeminiClient.Content? Content;
     [ExternalName("finishReason")] public string? FinishReason;
+    /// What Google Search found for the answer, as Gemini wrote it: read as `GeminiClient.Grounding`, kept whole on the
+    /// search's blocks. Absent when the model did not search.
+    [ExternalName("groundingMetadata")] public Json? GroundingMetadata;
   }
 
   public class Content {
@@ -427,10 +651,40 @@ public class GeminiClient : ILlmClient {
   }
 
   /// The token counts. ⚠ The meter prices from these, and `promptTokenCount` INCLUDES the cached prefix — see
-  /// `GeminiClient.Cached`, which is why the client subtracts it rather than reporting both.
+  /// `GeminiClient.Cached`, which is why the client subtracts it rather than reporting both. What a search brought into
+  /// the prompt is counted apart from it (`toolUsePromptTokenCount`), and billed as input.
   public class Usage {
     [ExternalName("promptTokenCount")] public int PromptTokenCount;
     [ExternalName("candidatesTokenCount")] public int CandidatesTokenCount;
     [ExternalName("cachedContentTokenCount")] public int CachedContentTokenCount;
+    [ExternalName("toolUsePromptTokenCount")] public int ToolUsePromptTokenCount;
+  }
+
+  /// `groundingMetadata`, read: what the model searched for, the suggestions Google's terms ask an app to show, the pages
+  /// found, and which words each page supports.
+  public class Grounding {
+    [ExternalName("webSearchQueries")] public List<string>? WebSearchQueries;
+    [ExternalName("searchEntryPoint")] public GeminiClient.SearchEntryPoint? SearchEntryPoint;
+    [ExternalName("groundingChunks")] public List<Json>? GroundingChunks;
+    [ExternalName("groundingSupports")] public List<GeminiClient.GroundingSupport>? GroundingSupports;
+  }
+
+  /// The search suggestions as Google renders them: HTML and CSS an app shows beside the answer.
+  public class SearchEntryPoint {
+    [ExternalName("renderedContent")] public string? RenderedContent;
+  }
+
+  /// Some words of the answer (`segment`) and the pages that support them, by their place in `groundingChunks`.
+  public class GroundingSupport {
+    [ExternalName("segment")] public Json? Segment;
+    [ExternalName("groundingChunkIndices")] public List<int>? GroundingChunkIndices;
+    [ExternalName("confidenceScores")] public Json? ConfidenceScores;
+  }
+
+  /// One citation as a text block carries it: a support with its pages in place of their numbers, in Gemini's own names.
+  public class CitedSupport {
+    [ExternalName("segment")] public Json? Segment;
+    [ExternalName("groundingChunks")] public List<Json> GroundingChunks = [];
+    [ExternalName("confidenceScores")] public Json? ConfidenceScores;
   }
 }

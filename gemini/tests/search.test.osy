@@ -1,0 +1,279 @@
+// Osysharp.Models.Gemini — Google Search grounding on Gemini 2.5 Flash-Lite (PLATFORM-1294). The search goes out as
+// `googleSearch` only where no list of domains is in force, since Gemini's tool takes none. What it found comes back as
+// the provider's own blocks, cited and metered, and goes back on a following turn as words alone. `Http.Post.Stub` and
+// `Http.StreamEvents.Stub` stand in for the API: nothing is sent.
+using Osysharp.Llm;
+using Osysharp.Http;
+using PlantNursery;
+using Osysharp.Models.Gemini;
+
+[TestFixture]
+void Searching() {
+  Secret.Gemini.Stub("g-test");
+}
+
+// ── what Gemini answers ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// The source the answer cites.
+string Source() {
+  return "{\"web\":{\"uri\":\"https://vertexaisearch.cloud.google.com/grounding-api-redirect/fig\",\"title\":\"gardens.example\"}}";
+}
+
+/// The words the answer cites its source for.
+string Segment() {
+  return "{\"startIndex\":0,\"endIndex\":34,\"text\":\"Water a fig once a week in summer.\"}";
+}
+
+/// What Gemini says it searched and found.
+string Grounded() {
+  return "{\"webSearchQueries\":[\"how often to water a fig tree\"],"
+    + "\"searchEntryPoint\":{\"renderedContent\":\"<div class=\\\"container\\\">fig watering</div>\"},"
+    + "\"groundingChunks\":[" + Source() + "],"
+    + "\"groundingSupports\":[{\"segment\":" + Segment() + ",\"groundingChunkIndices\":[0],\"confidenceScores\":[0.92]}]}";
+}
+
+/// The citation the words carry: the support, its sources in place of their numbers.
+string Cited() {
+  return "{\"segment\":" + Segment() + ",\"groundingChunks\":[" + Source() + "],\"confidenceScores\":[0.92]}";
+}
+
+/// The counts of a grounded answer: 800 in, 400 more for what the search brought in, 60 out.
+string GroundedUsage() {
+  return "{\"promptTokenCount\":800,\"candidatesTokenCount\":60,\"toolUsePromptTokenCount\":400,\"cachedContentTokenCount\":0}";
+}
+
+/// A whole grounded answer.
+HttpResponse SaysGrounded(string text) {
+  return new HttpResponse { StatusCode = 200, Body =
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":" + JsonSerializer.Serialize(text) + "}]},"
+    + "\"finishReason\":\"STOP\",\"groundingMetadata\":" + Grounded() + "}],\"usageMetadata\":" + GroundedUsage() + "}" };
+}
+
+/// Gemini's stand-in: it keeps each request it is sent, and answers grounded.
+void AnsweringGrounded() {
+  Http.Post.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body, Key = headers["x-goog-api-key"], Seq = Sent.Count() };
+    return SaysGrounded("Water a fig once a week in summer.");
+  });
+}
+
+/// A question looked up through Google Search: at most `uses` searches, held to `domains`, never reaching `blocked`.
+LlmRequest LookUp(string question, List<string> domains, List<string> blocked) {
+  var request = RequestOf(question, "You advise growers.");
+  request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebSearch, MaxUses = 1,
+                                              AllowedDomains = domains, BlockedDomains = blocked });
+  return request;
+}
+
+/// The type of what refused `request` on the nursery's model `model`, or "served".
+[SuppressWarning("observability-catch-without-log")]
+string RefusedOn(LlmRequest request, string model) {
+  try { await Llm.Complete(request, new LlmCall { Model = model }); return "served"; }
+  catch (Exception e) { return e.Type; }
+}
+
+/// The model's answer goes into the conversation as its turn, and the grower asks on.
+void AskOn(LlmRequest request, List<LlmContentBlock> answer, string question) {
+  request.Messages.Add(new LlmMessage { Role = "assistant", Content = answer });
+  request.Messages.Add(new LlmMessage { Role = "user", Content = [ new LlmContentBlock { Kind = LlmBlockKind.Text, Text = question } ] });
+}
+
+List<Sent> InOrder() { return Sent.OrderBy(s => s.Seq).ToList(); }
+
+// ── the lines ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// ⭐ PLATFORM-1294 (A1). A web search on Gemini 2.5 Flash-Lite goes out as Gemini's `googleSearch` tool and nothing more.
+/// The answer comes back as the search (its queries), what it found, and the words citing their source. The meter counts
+/// the tokens the search brought in as input and one search, since Google bills a grounded prompt once. The search
+/// suggestions Google's terms ask an app to show are read off the answer.
+[Test(Searching)]
+void a_web_search_goes_out_as_google_search_on_flash_lite_and_comes_back_cited_and_priced() {
+  AnsweringGrounded();
+  var answer = await Llm.Complete(LookUp("How often do I water a fig?", [], []), new LlmCall { Model = "Searcher" });
+
+  var sent = Sent.Single();
+  Assert.Equal("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent", sent.Url);
+  Assert.Equal("g-test", sent.Key);
+  Assert.Contains("\"tools\":[{\"googleSearch\":{}}]", sent.Body);
+  Assert.DoesNotContain("functionDeclarations", sent.Body);
+  Assert.DoesNotContain("urlContext", sent.Body);
+  Assert.DoesNotContain("google_search_retrieval", sent.Body);
+  Assert.DoesNotContain("toolConfig", sent.Body);
+
+  var content = answer.Response.Content;
+  Assert.Equal(3, content.Count);
+  Assert.Equal(LlmBlockKind.ServerToolUse, content[0].Kind);
+  Assert.Equal("gemini-search-0", content[0].ToolUseId);
+  Assert.Equal("web_search", content[0].ToolName);
+  Assert.Equal("{\"queries\":[\"how often to water a fig tree\"]}", content[0].InputJson);
+  Assert.Equal(Grounded(), content[0].ProviderJson);
+  Assert.Equal(LlmBlockKind.ServerToolResult, content[1].Kind);
+  Assert.Equal("gemini-search-0", content[1].ToolUseId);
+  Assert.Equal("web_search_tool_result", content[1].ToolName);
+  Assert.Equal(Grounded(), content[1].ProviderJson);
+  Assert.Equal(LlmBlockKind.Text, content[2].Kind);
+  Assert.Equal("Water a fig once a week in summer.", content[2].Text);
+  Assert.Equal("[" + Cited() + "]", content[2].CitationsJson);
+  Assert.Equal(LlmStopReason.EndTurn, answer.Response.StopReason);
+  Assert.Equal("<div class=\"container\">fig watering</div>", GeminiClient.SearchSuggestions(content));
+
+  // 800 + 400 in at $0.10 a million, 60 out at $0.40, and one grounded prompt at $35 a thousand.
+  var row = ModelCall.Single();
+  Assert.Equal(1200, row.InputTokens);
+  Assert.Equal(60, row.OutputTokens);
+  Assert.Equal(1, row.WebSearches);
+  Assert.Equal(120 + 24 + 35000, row.CostMicros);
+}
+
+/// ⭐ PLATFORM-1294 (A2). Gemini's `googleSearch` takes no list of domains, so under one it is never sent. That covers the
+/// organization's list, the app's own domains to keep to, and the app's blocked domains. Flash-Lite is passed over before
+/// anything is held, sent or metered, and with no model left the call is refused. With no list, it is sent.
+[Test(Searching)]
+void under_a_domain_list_a_gemini_web_search_is_refused_before_anything_is_sent() {
+  AnsweringGrounded();
+
+  ProviderWebDomainsInForce.Stub(() => "gardens.example");
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], []), "Searcher"));
+  ProviderWebDomainsInForce.Stub(() => "");
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", ["gardens.example"], []), "Searcher"));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(LookUp("How often do I water a fig?", [], ["spam.example"]), "Searcher"));
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(0, ModelCall.Count());
+
+  Assert.Equal("served", RefusedOn(LookUp("How often do I water a fig?", [], []), "Searcher"));
+  Assert.Equal(1, Sent.Count());
+}
+
+/// ⭐ PLATFORM-1294 (A3). On Gemini 2.5 a built-in tool does not go beside the app's own functions, and a search beside a
+/// schema for the answer is held back. Either way Flash-Lite is passed over and nothing is sent. The same requests
+/// without the search are served.
+[Test(Searching)]
+void a_gemini_web_search_beside_the_apps_tools_or_a_schema_is_passed_over() {
+  AnsweringGrounded();
+  var withTools = LookUp("Any figs left?", [], []);
+  withTools.Tools.Add(new LlmToolDefinition {
+    Name = "in_stock", Description = "How many of a plant the nursery has.",
+    InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"plant\":{\"type\":\"string\"}},\"required\":[\"plant\"]}",
+  });
+  var withSchema = LookUp("How often do I water a fig?", [], []);
+  withSchema.OutputSchemaJson = "{\"type\":\"object\",\"properties\":{\"WaterEveryDays\":{\"type\":\"integer\"}}}";
+
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(withTools, "Searcher"));
+  Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedOn(withSchema, "Searcher"));
+  Assert.Equal(0, Sent.Count());
+  Assert.Equal(0, ModelCall.Count());
+
+  withTools.ServerTools.Clear();
+  withSchema.ServerTools.Clear();
+  Assert.Equal("served", RefusedOn(withTools, "Searcher"));
+  Assert.Equal("served", RefusedOn(withSchema, "Searcher"));
+  Assert.True(InOrder().All(s => !s.Body.Contains("googleSearch")));
+}
+
+LlmContentBlock Used(string id, string name, string? json) {
+  return new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse, ToolUseId = id, ToolName = name, InputJson = "{}", ProviderJson = json };
+}
+
+LlmContentBlock Found(string id, string name) {
+  return new LlmContentBlock { Kind = LlmBlockKind.ServerToolResult, ToolUseId = id, ToolName = name, ProviderJson = Grounded() };
+}
+
+LlmContentBlock Words(string text) { return new LlmContentBlock { Kind = LlmBlockKind.Text, Text = text }; }
+
+/// A search request going on from the model's turn `turn`.
+LlmRequest HandedBack(List<LlmContentBlock> turn) {
+  var request = LookUp("How often do I water a fig?", [], []);
+  AskOn(request, turn, "And an olive?");
+  return request;
+}
+
+/// ⭐ PLATFORM-1294 (A4). On the following turn the earlier answer goes back as its words alone, since Gemini has no slot
+/// for its search or what it found, and no citation goes with them. A block Gemini did not make never goes back:
+/// another tool's call, another provider's search, a search with nothing of Gemini's, a result that answers no search,
+/// or a search with no result. Each is refused before anything is sent. What Gemini made goes back.
+[Test(Searching)]
+void earlier_grounding_goes_back_as_words_alone_and_a_made_up_block_is_refused() {
+  AnsweringGrounded();
+  var request = LookUp("How often do I water a fig?", [], []);
+  var first = await Llm.Complete(request, new LlmCall { Model = "Searcher" });
+  AskOn(request, first.Response.Content, "And an olive?");
+  await Llm.Complete(request, new LlmCall { Model = "Searcher" });
+
+  var second = InOrder()[1].Body;
+  Assert.Contains("\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"How often do I water a fig?\"}]},"
+    + "{\"role\":\"model\",\"parts\":[{\"text\":\"Water a fig once a week in summer.\"}]},"
+    + "{\"role\":\"user\",\"parts\":[{\"text\":\"And an olive?\"}]}]", second);
+  Assert.DoesNotContain("gemini-search", second);
+  Assert.DoesNotContain("groundingMetadata", second);
+  Assert.DoesNotContain("vertexaisearch", second);
+  Assert.Contains("\"tools\":[{\"googleSearch\":{}}]", second);
+
+  var refused = "ArgumentException";
+  var openAis = "{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"fig\"}}";
+  Assert.Equal(refused, RefusedOn(HandedBack([Used("gemini-search-0", "google_search", Grounded()),
+    Found("gemini-search-0", "google_search_tool_result"), Words("x")]), "Searcher"));
+  Assert.Equal(refused, RefusedOn(HandedBack([Used("ws_1", "web_search", openAis), Found("ws_1", "web_search_tool_result"), Words("x")]), "Searcher"));
+  Assert.Equal(refused, RefusedOn(HandedBack([Used("gemini-search-0", "web_search", null), Found("gemini-search-0", "web_search_tool_result"), Words("x")]), "Searcher"));
+  Assert.Equal(refused, RefusedOn(HandedBack([Used("gemini-search-0", "web_search", "made up"), Found("gemini-search-0", "web_search_tool_result"), Words("x")]), "Searcher"));
+  Assert.Equal(refused, RefusedOn(HandedBack([Found("gemini-search-0", "web_search_tool_result"), Words("x")]), "Searcher"));
+  // A search with no result, in the model's last turn: the Llm kit lets it go on, and Gemini never leaves one waiting.
+  var waiting = LookUp("How often do I water a fig?", [], []);
+  waiting.Messages.Add(new LlmMessage { Role = "assistant", Content = [ Used("gemini-search-0", "web_search", Grounded()) ] });
+  Assert.Equal(refused, RefusedOn(waiting, "Searcher"));
+  Assert.Equal(2, Sent.Count());
+
+  Assert.Equal("served", RefusedOn(HandedBack([Used("gemini-search-0", "web_search", Grounded()),
+    Found("gemini-search-0", "web_search_tool_result"), Words("x")]), "Searcher"));
+  Assert.Equal(3, Sent.Count());
+}
+
+/// A grounded answer as Gemini streams it: the words in two chunks, what the search found in the last.
+List<string> StreamedGrounded() {
+  return [
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Water a fig \"}]}}],"
+      + "\"usageMetadata\":{\"promptTokenCount\":800,\"candidatesTokenCount\":3}}",
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"once a week in summer.\"}]},\"finishReason\":\"STOP\","
+      + "\"groundingMetadata\":" + Grounded() + "}],\"usageMetadata\":" + GroundedUsage() + "}",
+  ];
+}
+
+/// ⭐ PLATFORM-1294 (A5). A streamed grounded answer arrives as its words as they are written. Then, from the last chunk,
+/// come the search and what it found as the provider's own blocks and the source the words cite. It closes with the
+/// whole answer in order, and the search on the meter.
+[Test(Searching)]
+void a_streamed_grounded_answer_ends_with_its_blocks_and_the_search_on_the_meter() {
+  Http.StreamEvents.Stub((url, body, headers) => {
+    new Sent { Url = url, Body = body };
+    return StreamedGrounded();
+  });
+  List<LlmStreamEvent> events = [];
+  await foreach (var e in Llm.Stream(LookUp("How often do I water a fig?", [], []), new LlmCall { Model = "Searcher" })) { events.Add(e); }
+
+  var sent = Sent.Single();
+  Assert.Equal("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:streamGenerateContent?alt=sse", sent.Url);
+  Assert.Contains("\"tools\":[{\"googleSearch\":{}}]", sent.Body);
+
+  var words = string.Join("", events.Where(e => e.Kind == LlmStreamEventKind.TextDelta).Select(e => e.Delta ?? "").ToList());
+  Assert.Equal("Water a fig once a week in summer.", words);
+  var blocks = events.Where(e => e.Kind == LlmStreamEventKind.ProviderBlock).ToList();
+  Assert.Equal(2, blocks.Count);
+  Assert.Equal(LlmBlockKind.ServerToolUse, blocks[0].Block!.Kind);
+  Assert.Equal("web_search", blocks[0].Block!.ToolName);
+  Assert.Equal(LlmBlockKind.ServerToolResult, blocks[1].Block!.Kind);
+  Assert.Equal("gemini-search-0", blocks[1].Block!.ToolUseId);
+  Assert.Equal(Cited(), events.Single(e => e.Kind == LlmStreamEventKind.Citation).CitationJson);
+
+  var closing = events.Last();
+  Assert.Equal(LlmStreamEventKind.MessageComplete, closing.Kind);
+  Assert.Equal(3, closing.Content.Count);
+  Assert.Equal(Grounded(), closing.Content[0].ProviderJson);
+  Assert.Equal("Water a fig once a week in summer.", closing.Content[2].Text);
+  Assert.Equal("[" + Cited() + "]", closing.Content[2].CitationsJson);
+  Assert.Equal(1, closing.WebSearches);
+  Assert.Equal(1200, closing.InputTokens);
+  Assert.Equal(60, closing.OutputTokens);
+
+  var row = ModelCall.Single();
+  Assert.Equal(1, row.WebSearches);
+  Assert.Equal(120 + 24 + 35000, row.CostMicros);
+}

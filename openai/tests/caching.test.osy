@@ -64,7 +64,7 @@ void openai_gets_a_prompt_cache_key_and_the_stable_prefix_first() {
   await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Writer" });
   await Llm.Complete(Cooking("You help somebody cook.", "And the onions?"), new LlmCall { Model = "Writer" });
   await Llm.Complete(Cooking("You help somebody bake.", "How long?"), new LlmCall { Model = "Writer" });
-  await Llm.Complete(RequestOf("How long do lentils take?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(LlmRequest.FromPrompt("How long do lentils take?"), new LlmCall { Model = "Writer" });
   await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Local" });
   var bodies = Bodies();
 
@@ -106,14 +106,14 @@ void gpt_5_6_cache_writes_are_settled_at_the_write_rate() {
 
   // Writes that do not fit inside the prompt: all of them settled, none clamped. 400 × 1 + 600 × 0.1 + 800 × 1.25
   Http.Post.Stub((url, body, headers) => SaysAfterCaching(1000, 600, 800, 0));
-  var asked = await Llm.Complete(RequestOf("How long?"), new LlmCall { Model = "Writer" });
+  var asked = await Llm.Complete(LlmRequest.FromPrompt("How long?"), new LlmCall { Model = "Writer" });
   var beside = ModelCall.Single(c => c.Call == asked.Call);
   Assert.Equal(400, beside.InputTokens);
   Assert.Equal(800, beside.CacheWriteTokens);
   Assert.Equal(1460, beside.CostMicros);
 
   // The whole prompt written: input and write on every token, within what was held.
-  var prompt = EstimateTokens(request);
+  var prompt = LlmRequest.EstimateTokens(request);
   Http.Post.Stub((url, body, headers) => SaysAfterCaching(prompt, 0, prompt, 100));
   var written = await Llm.Complete(request, new LlmCall { Model = "Writer" });
   var whole = ModelCall.Single(c => c.Call == written.Call);
@@ -181,10 +181,10 @@ void caching_by_model_from_the_price_list() {
 [Test(CacheKeys)]
 void o3_mini_settles_a_cached_read_never_below_its_bill() {
   Http.Post.Stub((url, body, headers) => SaysAfterCaching(3000, 1000, 0, 0));
-  var o3 = await Llm.Complete(RequestOf("Plan the week's meals."), new LlmCall { Model = "Reasoner" });
+  var o3 = await Llm.Complete(LlmRequest.FromPrompt("Plan the week's meals."), new LlmCall { Model = "Reasoner" });
   // 2000 × 2 + 1000 × 0.5
   Assert.Equal(4500, ModelCall.Single(c => c.Call == o3.Call).CostMicros);
-  var mini = await Llm.Complete(RequestOf("Plan the week's meals."), new LlmCall { Model = "SmallReasoner" });
+  var mini = await Llm.Complete(LlmRequest.FromPrompt("Plan the week's meals."), new LlmCall { Model = "SmallReasoner" });
   var row = ModelCall.Single(c => c.Call == mini.Call);
   Assert.Equal(1000, row.CacheReadTokens);
   // 2000 × 1.1 + 1000 × 1.1 — not below 2000 × 1.1 + 1000 × 0.55, what a read at half of input would bill.
@@ -198,9 +198,9 @@ void o3_mini_settles_a_cached_read_never_below_its_bill() {
 void a_one_off_to_a_provider_that_declares_nothing_is_held_at_the_dearest_write() {
   var words = "How long do lentils take?";
   for (var i = 0; i < 400; i++) { words = words + " and beans"; }
-  var request = RequestOf(words);
+  var request = LlmRequest.FromPrompt(words);
   request.MaxTokens = 10;
-  var prompt = EstimateTokens(request);
+  var prompt = LlmRequest.EstimateTokens(request);
   Http.Post.Stub((url, body, headers) => SaysAfterCaching(prompt, 0, prompt, 10));
   var answered = await Llm.Complete(request, new LlmCall { Model = "Proxied" });
   var row = ModelCall.Single(c => c.Call == answered.Call);
@@ -209,7 +209,7 @@ void a_one_off_to_a_provider_that_declares_nothing_is_held_at_the_dearest_write(
   Assert.Equal(Llm.ReserveFor(request, "Proxied"), row.ReservedMicros);
 }
 
-/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `InputWindowOf` falls back to): the
+/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `ModelPrice.InputWindowOf` falls back to): the
 /// "Maximum input tokens" of its page on OpenAI's site where it gives one, else its context window; a dated snapshot as its
 /// model; none for a model the pages are not read for, nor from a client pointed at another endpoint.
 [Test]

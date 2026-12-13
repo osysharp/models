@@ -139,7 +139,7 @@ void a_web_search_goes_out_on_the_responses_api_bounded_stateless_and_priced() {
 [Test(Searching)]
 void the_orgs_domain_list_goes_out_as_allowed_domains_narrowed_never_widened() {
   Answering(Said("Twenty minutes.", ""));
-  ProviderWebDomainsInForce.Stub(() => "recipes.example, kitchen.example");
+  LlmServerTool.WebDomainsInForce.Stub(() => "recipes.example, kitchen.example");
 
   Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], []), "Searcher").Text());
   Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, ["shop.recipes.example"], []), "Searcher").Text());
@@ -161,24 +161,24 @@ void the_orgs_domain_list_goes_out_as_allowed_domains_narrowed_never_widened() {
 void under_a_domain_list_a_reasoning_model_is_passed_over_and_never_sent_the_search() {
   Answering(Said("Twenty minutes.", ""));
 
-  ProviderWebDomainsInForce.Stub(() => "recipes.example");
+  LlmServerTool.WebDomainsInForce.Stub(() => "recipes.example");
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Reasoner"));
-  ProviderWebDomainsInForce.Stub(() => "recipes.example/soups");
+  LlmServerTool.WebDomainsInForce.Stub(() => "recipes.example/soups");
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Searcher"));
   List<string> many = [];
   for (var i = 0; i <= 100; i = i + 1) { many.Add("site" + i.ToString() + ".example"); }
   var wide = string.Join(", ", many);
-  ProviderWebDomainsInForce.Stub(() => wide);
+  LlmServerTool.WebDomainsInForce.Stub(() => wide);
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Searcher"));
   // The box's own list binds as the organization's does.
-  ProviderWebDomainsInForce.Stub(() => "");
+  LlmServerTool.WebDomainsInForce.Stub(() => "");
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, ["recipes.example"], []), "Reasoner"));
   Assert.Equal("Osysharp.Llm.LlmRouteDenied", RefusedAs(LookUp("How long do red lentils take?", 2, [], many), "Searcher"));
   Assert.Equal(0, Sent.Count());
   Assert.Equal(0, ModelCall.Count());
 
   // gpt-4.1 holds a list of domains: it is sent one.
-  ProviderWebDomainsInForce.Stub(() => "recipes.example");
+  LlmServerTool.WebDomainsInForce.Stub(() => "recipes.example");
   Assert.Equal("served", RefusedAs(LookUp("How long do red lentils take?", 2, [], []), "Searcher"));
   Assert.Contains("\"allowed_domains\":[\"recipes.example\"]", Sent.Single().Body);
 }

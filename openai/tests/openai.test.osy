@@ -168,7 +168,7 @@ string AskedWith(LlmEffort? effort, List<LlmServerToolKind> tools) {
     new Sent { Url = url, Body = body };
     return Says("Twenty minutes.", 100, 0, 10);
   });
-  var request = RequestOf("How long do lentils take?", "You help somebody cook.");
+  var request = LlmRequest.FromPrompt("How long do lentils take?", "You help somebody cook.");
   request.Effort = effort;
   foreach (var kind in tools) { request.ServerTools.Add(new LlmServerTool { Kind = kind, MaxUses = 1 }); }
   try { return (await Llm.Complete(request, new LlmCall())).Text(); }
@@ -182,7 +182,7 @@ string OfferedOn(string model, LlmServerToolKind kind) {
     new Sent { Url = url, Body = body };
     return Says("Twenty minutes.", 100, 0, 10);
   });
-  var request = RequestOf("How long do lentils take?", "You help somebody cook.");
+  var request = LlmRequest.FromPrompt("How long do lentils take?", "You help somebody cook.");
   request.ServerTools.Add(new LlmServerTool { Kind = kind, MaxUses = 1 });
   try { return (await Llm.Complete(request, new LlmCall { Model = model })).Text(); }
   catch (Exception e) { return e.Type; }

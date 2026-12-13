@@ -173,7 +173,7 @@ void openai_gets_a_prompt_cache_key_and_the_stable_prefix_first() {
   await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Writer" });
   await Llm.Complete(Cooking("You help somebody cook.", "And the onions?"), new LlmCall { Model = "Writer" });
   await Llm.Complete(Cooking("You help somebody bake.", "How long?"), new LlmCall { Model = "Writer" });
-  await Llm.Complete(RequestOf("How long do lentils take?"), new LlmCall { Model = "Writer" });
+  await Llm.Complete(LlmRequest.FromPrompt("How long do lentils take?"), new LlmCall { Model = "Writer" });
   await Llm.Complete(Cooking("You help somebody cook.", "How long?"), new LlmCall { Model = "Local" });
   var bodies = Bodies();
 
@@ -239,7 +239,7 @@ using Osysharp.Models.OpenAi;
 [Test(Searching)]
 void the_orgs_domain_list_goes_out_as_allowed_domains_narrowed_never_widened() {
   Answering(Said("Twenty minutes.", ""));
-  ProviderWebDomainsInForce.Stub(() => "recipes.example, kitchen.example");
+  LlmServerTool.WebDomainsInForce.Stub(() => "recipes.example, kitchen.example");
 
   Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, [], []), "Searcher").Text());
   Assert.Equal("Twenty minutes.", Turn(LookUp("How long do red lentils take?", 2, ["shop.recipes.example"], []), "Searcher").Text());

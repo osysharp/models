@@ -36,7 +36,7 @@ Recipe ReadRecipeFile(string mediaType, byte[] bytes) { return await Llm.Extract
 
 /// One turn with a tool the model may — or must — call.
 LlmResult AskWithPantry(string question, LlmToolChoice choice) {
-  var request = RequestOf(question, "You help somebody cook from what they have.");
+  var request = LlmRequest.FromPrompt(question, "You help somebody cook from what they have.");
   request.Tools.Add(new LlmToolDefinition {
     Name = "in_pantry", Description = "Whether an ingredient is in the pantry.",
     InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"ingredient\":{\"type\":\"string\"}},\"required\":[\"ingredient\"]}",
@@ -49,7 +49,7 @@ LlmResult AskWithPantry(string question, LlmToolChoice choice) {
 /// The turn after the pantry tool answered: its result, then a note and a photo of the shelf in the same message — what
 /// an agent's round sends when a tool hands back a file.
 LlmResult AnswerFromThePantry() {
-  var request = RequestOf("Do I have cumin?", "You help somebody cook from what they have.");
+  var request = LlmRequest.FromPrompt("Do I have cumin?", "You help somebody cook from what they have.");
   request.Tools.Add(new LlmToolDefinition {
     Name = "in_pantry", Description = "Whether an ingredient is in the pantry.",
     InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"ingredient\":{\"type\":\"string\"}},\"required\":[\"ingredient\"]}",
@@ -66,7 +66,7 @@ LlmResult AnswerFromThePantry() {
 /// A question the box looks up through OpenAI's web search: at most `uses` searches, held to `domains`, never reaching
 /// `blocked`.
 LlmRequest LookUp(string question, int uses, List<string> domains, List<string> blocked) {
-  var request = RequestOf(question, "You help somebody cook.");
+  var request = LlmRequest.FromPrompt(question, "You help somebody cook.");
   request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebSearch, MaxUses = uses,
                                               AllowedDomains = domains, BlockedDomains = blocked });
   return request;

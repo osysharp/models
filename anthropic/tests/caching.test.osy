@@ -205,7 +205,7 @@ void an_out_of_order_request_is_refused_before_anything_is_reserved() {
 [Test(CachingDesk)]
 void reserve_for_is_what_the_call_reserves() {
   // Dollars a million: input 1, output 5, read 0.10, a five-minute write 1.25, an hour's 2.
-  SetModelPrice("Desk", 1m, 5m);
+  ModelPrice.Set("Desk", 1m, 5m);
   UnitOfWork.Commit();
   Recording();
   var designer = DesignerTurn();
@@ -220,13 +220,13 @@ void reserve_for_is_what_the_call_reserves() {
   plain.Tools = [];
   foreach (var s in plain.SystemSegments) { s.Stability = LlmCacheStability.Turn; }
   foreach (var m in plain.Messages) { m.Stability = LlmCacheStability.Turn; }
-  var prompt = EstimateTokens(plain);
+  var prompt = LlmRequest.EstimateTokens(plain);
   Assert.Equal(prompt + 5, Llm.ReserveFor(plain, "Desk"));
   plain.Tools = DesignerTurn().Tools;
   plain.ToolsStability = LlmCacheStability.Turn;
   plain.ToolChoice = LlmToolChoice.None;
-  Assert.Equal(EstimateTokens(plain) + 5, Llm.ReserveFor(plain, "Desk"));
-  Assert.Equal(2 * EstimateTokens(designer) + 5, expected);
+  Assert.Equal(LlmRequest.EstimateTokens(plain) + 5, Llm.ReserveFor(plain, "Desk"));
+  Assert.Equal(2 * LlmRequest.EstimateTokens(designer) + 5, expected);
 }
 
 /// ⭐ PLATFORM-982. `Llm.ReserveFor(promptTokens, answerTokens, model)` — asked with counts, no request — is the most a call
@@ -235,20 +235,20 @@ void reserve_for_is_what_the_call_reserves() {
 /// held at input.
 [Test(CachingDesk)]
 void reserve_for_tokens_is_the_most_a_call_of_that_size_holds() {
-  SetModelPrice("Desk", 1m, 5m);
+  ModelPrice.Set("Desk", 1m, 5m);
   UnitOfWork.Commit();
   Recording();
   var designer = DesignerTurn();
   designer.MaxTokens = 1;
   var answered = await Llm.Complete(designer, new LlmCall());
-  Assert.Equal(ModelCall.Single(c => c.Call == answered.Call).ReservedMicros, Llm.ReserveFor(EstimateTokens(designer), 1, "Desk"));
+  Assert.Equal(ModelCall.Single(c => c.Call == answered.Call).ReservedMicros, Llm.ReserveFor(LlmRequest.EstimateTokens(designer), 1, "Desk"));
 
   var plain = DesignerTurn();
   plain.MaxTokens = 1;
   plain.Tools = [];
   foreach (var s in plain.SystemSegments) { s.Stability = LlmCacheStability.Turn; }
   foreach (var m in plain.Messages) { m.Stability = LlmCacheStability.Turn; }
-  var prompt = EstimateTokens(plain);
+  var prompt = LlmRequest.EstimateTokens(plain);
   Assert.Equal(prompt + 5, Llm.ReserveFor(plain, "Desk"));
   Assert.Equal(2 * prompt + 5, Llm.ReserveFor(prompt, 1, "Desk"));
 }
@@ -287,9 +287,9 @@ void caching_by_family_on_dated_and_platform_ids() {
 /// dearest write.
 [Test(CachingDesk)]
 void reserve_for_on_a_key_is_what_a_call_on_that_key_reserves() {
-  SetModelPrice("Desk", 1m, 5m);
+  ModelPrice.Set("Desk", 1m, 5m);
   UnitOfWork.Commit();
-  ScriptedAnswer.Stub((model, request) => Scripted.Text("The 14:10.", 10, 1));
+  ScriptedModel.AnswerFor.Stub((model, request) => Scripted.Text("The 14:10.", 10, 1));
   var asked = "Next ferry from Visby?";
   for (var i = 0; i < 300; i++) { asked = asked + " With a car."; }
   var request = new LlmRequest { MaxTokens = 1 };
@@ -302,7 +302,7 @@ void reserve_for_on_a_key_is_what_a_call_on_that_key_reserves() {
   Assert.True(keyed > plain, keyed.ToString() + " <= " + plain.ToString());
 }
 
-/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `InputWindowOf` falls back to), by its
+/// ⭐ PLATFORM-965. A model's input window (`LlmModel.DeclaredInputWindow()`, what `ModelPrice.InputWindowOf` falls back to), by its
 /// family from Anthropic's models table: a million tokens on Opus 5.5 and Sonnet 4.6 (a dated snapshot too), 200,000 on
 /// Haiku 4.5 and Opus 4; none on Claude 3, whose figures no page gives each model, nor for an id in a cloud platform's form.
 [Test]

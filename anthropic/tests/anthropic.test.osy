@@ -138,8 +138,8 @@ void a_file_no_model_reads_is_refused_before_anything_is_sent() {
 void an_app_that_names_anthropic_tests_its_calls_with_the_script_and_nothing_goes_out() {
   // The app's model is Anthropic's; the test scripts every model, so the script answers under the model's own name
   // and the network is never asked — `Http.Post` is not stubbed, and a call to it would fail the test.
-  EveryModelIsScripted.Stub(() => true);
-  ScriptedAnswer.Stub((model, request) => Scripted.Text("Scripted for " + model + ".", 1000, 200));
+  ScriptedModel.EveryModelIsScripted.Stub(() => true);
+  ScriptedModel.AnswerFor.Stub((model, request) => Scripted.Text("Scripted for " + model + ".", 1000, 200));
   Assert.Equal("Scripted for Desk.", Answer("When is the next ferry?"));
 
   // Everything around the provider is real: the meter prices the script's counts at the app's own prices.
@@ -268,7 +268,7 @@ void web_searches_are_held_inside_the_budget_and_an_over_budget_call_is_refused(
     new Sent { Url = url, Body = body };
     return Streams("The 14:10.");
   });
-  SetBudget("app", "", LlmBudgetWindow.Day, 0.005m);
+  LlmBudget.Set("app", "", LlmBudgetWindow.Day, 0.005m);
   UnitOfWork.Commit();
 
   Assert.Throws<LlmBudgetExceeded>(() => StreamedTurn(LookUp("When is the next ferry from Visby?")));
@@ -276,7 +276,7 @@ void web_searches_are_held_inside_the_budget_and_an_over_budget_call_is_refused(
   Assert.Equal(ModelCallOutcome.OverBudget, ModelCall.Single().Outcome);
 
   // The same question without the search fits, and is served.
-  Assert.Equal("The 14:10.", StreamedTurn(RequestOf("When is the next ferry from Visby?")).Content[0].Text);
+  Assert.Equal("The 14:10.", StreamedTurn(LlmRequest.FromPrompt("When is the next ferry from Visby?")).Content[0].Text);
 }
 
 /// A thinking block as Anthropic returns it: its summary left out, and the signature it is checked by.
@@ -298,7 +298,7 @@ void effort_goes_out_with_adaptive_thinking_and_the_thinking_goes_back_unchanged
     return Says("Then 14:10.", 1300, 40);
   });
 
-  var request = RequestOf("Which sailing gets two cars to Visby before noon on Friday?");
+  var request = LlmRequest.FromPrompt("Which sailing gets two cars to Visby before noon on Friday?");
   request.Effort = LlmEffort.High;
   var first = await Llm.Complete(request, new LlmCall());
   Assert.Equal("Friday 09:30.", first.Text());
@@ -319,7 +319,7 @@ void effort_goes_out_with_adaptive_thinking_and_the_thinking_goes_back_unchanged
 
 /// A question asked again after the model's own turn, in which a block "Anthropic made" (`made`) goes back.
 LlmRequest HandedBack(LlmBlockKind kind, string made, string id = "") {
-  var request = RequestOf("When is the next ferry from Visby?");
+  var request = LlmRequest.FromPrompt("When is the next ferry from Visby?");
   request.Messages.Add(new LlmMessage { Role = "assistant", Content = [
     new LlmContentBlock { Kind = kind, ToolUseId = id, ProviderJson = made },
     new LlmContentBlock { Kind = LlmBlockKind.Text, Text = "At 14:10." } ] });
@@ -516,12 +516,12 @@ void a_fetch_goes_out_bounded_and_a_waiting_call_only_under_the_name_it_was_judg
     new Sent { Url = url, Body = body };
     return Streams("At 14:10.");
   });
-  var fetch = RequestOf("What does the timetable page say?");
+  var fetch = LlmRequest.FromPrompt("What does the timetable page say?");
   fetch.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebFetch, MaxUses = 1 });
   Assert.Equal("At 14:10.", AnsweredOrRefused(fetch));
   Assert.Contains("\"name\":\"web_fetch\",\"max_uses\":1,\"max_content_tokens\":5000}", Sent.Single().Body);
 
-  var disguised = RequestOf("When is the next ferry from Visby?");
+  var disguised = LlmRequest.FromPrompt("When is the next ferry from Visby?");
   disguised.Messages.Add(new LlmMessage { Role = "assistant", Content = [ new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse,
     ToolUseId = "srvtoolu_03", ToolName = "web_search", ProviderJson = FetchBlock() } ] });
   disguised.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebSearch, MaxUses = 1 });
@@ -537,7 +537,7 @@ void a_fetch_goes_out_bounded_and_a_waiting_call_only_under_the_name_it_was_judg
 /// The model's turn: a search that ran (its call, unless `withTheSearch` is false, and its result: id srvtoolu_01), then a
 /// fetch the kit reads under `id`, whose own JSON is `made` — on a request that offers search alone.
 LlmRequest SearchedThenFetched(string id, string made, bool withTheSearch = true) {
-  var request = RequestOf("When is the next ferry from Visby?");
+  var request = LlmRequest.FromPrompt("When is the next ferry from Visby?");
   List<LlmContentBlock> turn = [];
   if (withTheSearch) {
     turn.Add(new LlmContentBlock { Kind = LlmBlockKind.ServerToolUse, ToolUseId = "srvtoolu_01", ToolName = "web_search", ProviderJson = SearchBlock() });
@@ -639,7 +639,7 @@ void a_round_of_tool_results_carries_the_rounds_cache_mark_on_the_wire() {
 
 /// A question, the model's call for the timetable, and its answer — the tools offered with `choice`.
 LlmRequest AfterOneSailing(LlmToolChoice choice) {
-  var request = RequestOf("Next ferry from Visby?", "You answer travellers of a ferry line.");
+  var request = LlmRequest.FromPrompt("Next ferry from Visby?", "You answer travellers of a ferry line.");
   request.Tools.Add(new LlmToolDefinition { Name = "next_sailing", Description = "The next sailing.",
     InputSchemaJson = "{\"type\":\"object\",\"properties\":{}}" });
   request.ToolChoice = choice;
@@ -776,7 +776,7 @@ void the_newer_usage_and_delta_fields_are_read_without_warning() {
     new Sent { Url = url, Body = body };
     return StreamsAsSentToday("The 14:10.");
   });
-  Assert.Equal("The 14:10.", StreamedTurn(RequestOf("When is the next ferry from Visby?")).Content[0].Text);
+  Assert.Equal("The 14:10.", StreamedTurn(LlmRequest.FromPrompt("When is the next ferry from Visby?")).Content[0].Text);
 
   // Priced from the counts, never from the tier, place or speed: 3000 at $0.10 a million and 20 at $0.50.
   var row = ModelCall.Single();

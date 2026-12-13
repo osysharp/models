@@ -177,7 +177,7 @@ using FerryDesk;
 [Test(PricedDesk)]
 void writes_reported_without_how_long_they_last_are_settled_at_the_hours_rate_when_an_hour_was_sent() {
   // Dollars a million: input 1, output 5, read 0.10, a five-minute write 1.25, an hour's 2.
-  SetModelPrice("Desk", 1m, 5m, 0.1m, 1.25m, null, 0, 0, 2m);
+  ModelPrice.Set("Desk", 1m, 5m, 0.1m, 1.25m, null, 0, 0, 2m);
   UnitOfWork.Commit();
   Http.Post.Stub((url, body, headers) => WroteWithoutSayingHowLong(3000));
 

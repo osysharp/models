@@ -41,7 +41,7 @@ Crossing ReadCrossing(string message, string model) {
 
 /// One turn with a tool the model may — or must — call.
 LlmResult AskWithTimetable(string question, LlmToolChoice choice) {
-  var request = RequestOf(question, "You answer travellers of a ferry line.");
+  var request = LlmRequest.FromPrompt(question, "You answer travellers of a ferry line.");
   request.Tools.Add(new LlmToolDefinition {
     Name = "next_sailing", Description = "The next sailing between two harbours.",
     InputSchemaJson = "{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}",
@@ -53,7 +53,7 @@ LlmResult AskWithTimetable(string question, LlmToolChoice choice) {
 
 /// A question the desk may look up on the web — Anthropic's own web search, at most three times.
 LlmRequest LookUp(string question) {
-  var request = RequestOf(question, "You answer travellers of a ferry line.");
+  var request = LlmRequest.FromPrompt(question, "You answer travellers of a ferry line.");
   request.ServerTools.Add(new LlmServerTool { Kind = LlmServerToolKind.WebSearch, MaxUses = 3 });
   return request;
 }

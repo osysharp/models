@@ -24,7 +24,7 @@ string SentAt(string name, LlmEffort effort) {
     return new HttpResponse { StatusCode = 200, Body = "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],"
       + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}" };
   });
-  var request = RequestOf("Which sailing gets two cars to Visby before noon on Friday?");
+  var request = LlmRequest.FromPrompt("Which sailing gets two cars to Visby before noon on Friday?");
   request.Effort = effort;
   await Llm.Complete(request, new LlmCall { Model = name });
   return Sent.OrderBy(s => s.Seq).ToList().Last().Body;
@@ -86,7 +86,7 @@ string OfferedTo(string name, LlmServerToolKind kind) {
     return new HttpResponse { StatusCode = 200, Body = "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],"
       + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}" };
   });
-  var request = RequestOf("When is the next ferry from Visby?");
+  var request = LlmRequest.FromPrompt("When is the next ferry from Visby?");
   request.ServerTools.Add(new LlmServerTool { Kind = kind, MaxUses = 1 });
   try { return (await Llm.Complete(request, new LlmCall { Model = name })).Text(); }
   catch (Exception e) { return e.Type; }

@@ -39,7 +39,7 @@ List<string> StreamedEvents(LlmThinkingShown? shown, LlmEffort? effort) {
     new Sent { Url = url, Body = body, Seq = Sent.Count() };
     return ThinksThenAnswers();
   });
-  var request = RequestOf("Which sailing gets two cars to Visby after noon on Friday?");
+  var request = LlmRequest.FromPrompt("Which sailing gets two cars to Visby after noon on Friday?");
   request.ThinkingShown = shown;
   request.Effort = effort;
   List<string> events = [];
@@ -54,7 +54,7 @@ string SentAsking(string name, LlmThinkingShown? shown, LlmEffort? effort) {
     return new HttpResponse { StatusCode = 200, Body = "{\"content\":[{\"type\":\"text\",\"text\":\"The 14:10.\"}],"
       + "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}" };
   });
-  var request = RequestOf("Which sailing gets two cars to Visby after noon on Friday?");
+  var request = LlmRequest.FromPrompt("Which sailing gets two cars to Visby after noon on Friday?");
   request.ThinkingShown = shown;
   request.Effort = effort;
   await Llm.Complete(request, new LlmCall { Model = name });
